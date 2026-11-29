@@ -72,7 +72,7 @@ export default function AlertTab({ cfg, form, setF, toast, confirm, onChanged })
   const mailTest = () => {
     setMailTesting(true);
     postJq('/api/sendmailtest.json', {
-      EmailHost: form.emailhost, SendEmailAccount: form.emailaccount, SendEmailPassword: form.emailpassword, RevcEmailList: form.emaillist,
+      EmailHost: form.emailhost, SendEmailUser: form.emaillogin, SendEmailAccount: form.emailaccount, SendEmailPassword: form.emailpassword, RevcEmailList: form.emaillist,
     }).then((res) => {
       if (res.status === 'true') toast('测试邮件已发送', 'ok');
       else toast(res.info || '发送失败', 'err');
@@ -127,7 +127,12 @@ export default function AlertTab({ cfg, form, setF, toast, confirm, onChanged })
         <Field label="SMTP 服务器" hint="465 端口自动使用 SSL/TLS 加密，587/25 端口自动协商 STARTTLS">
           <Input value={form.emailhost} onChange={(v) => setF('emailhost', v)} placeholder="smtp.example.com:465" />
         </Field>
-        <Field label="发件邮箱"><Input value={form.emailaccount} onChange={(v) => setF('emailaccount', v)} placeholder="alert@example.com" /></Field>
+        <Field label="登录邮箱" hint="用来登录 SMTP。和发件邮箱不同就填这里，留空则用发件邮箱登录">
+          <Input value={form.emaillogin} onChange={(v) => setF('emaillogin', v)} placeholder="smtp-user@example.com" />
+        </Field>
+        <Field label="发件邮箱" hint="收件人看到的发件人，可以和登录邮箱不同">
+          <Input value={form.emailaccount} onChange={(v) => setF('emailaccount', v)} placeholder="alert@example.com" />
+        </Field>
         <Field label="发件邮箱密码">
           <Input type="password" value={form.emailpassword} onChange={(v) => setF('emailpassword', v)} inputProps={{ autoComplete: 'new-password' }} />
         </Field>

@@ -70,6 +70,7 @@ export function fillForm(cfg) {
     pingtimeout: numVal(base.Pingtimeout || 3000),
     pingsize: numVal(base.Pingsize || 56),
     emailhost: txtVal(alert.EmailHost),
+    emaillogin: txtVal(alert.SendEmailUser),
     emailaccount: txtVal(alert.SendEmailAccount),
     emailpassword: txtVal(alert.SendEmailPassword),
     emaillist: txtVal(alert.RevcEmailList),
@@ -142,6 +143,7 @@ export function collectFromForms(cfg, f) {
   oa.AutoCreate = f.oauthAutoCreate ? '1' : '0';
   oa.DefaultRole = f.oauthRole || 'viewer';
   cfg.Alert.EmailHost = trim(f.emailhost);
+  cfg.Alert.SendEmailUser = trim(f.emaillogin);
   cfg.Alert.SendEmailAccount = trim(f.emailaccount);
   cfg.Alert.SendEmailPassword = f.emailpassword;
   cfg.Alert.RevcEmailList = trim(f.emaillist);

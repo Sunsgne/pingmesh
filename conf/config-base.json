@@ -44,6 +44,7 @@
     "EmailHost": "",
     "RevcEmailList": "",
     "SendEmailAccount": "",
+    "SendEmailUser": "",
     "SendEmailPassword": ""
   },
   "Network": {

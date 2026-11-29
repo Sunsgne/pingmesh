@@ -862,7 +862,11 @@ func configApiRoutes() {
 			return
 		}
 
-		err := funcs.SendMail(r.Form["SendEmailAccount"][0], r.Form["SendEmailPassword"][0], r.Form["EmailHost"][0], r.Form["RevcEmailList"][0], "报警测试邮件 - ZENLENET PingMesh", "报警测试邮件")
+		login := ""
+		if len(r.Form["SendEmailUser"]) > 0 {
+			login = r.Form["SendEmailUser"][0]
+		}
+		err := funcs.SendMail(login, r.Form["SendEmailAccount"][0], r.Form["SendEmailPassword"][0], r.Form["EmailHost"][0], r.Form["RevcEmailList"][0], "报警测试邮件 - ZENLENET PingMesh", "报警测试邮件")
 		if err != nil {
 			preout["info"] = err.Error()
 			RenderJson(w, preout)

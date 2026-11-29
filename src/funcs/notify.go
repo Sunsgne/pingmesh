@@ -128,7 +128,7 @@ func dispatchAlert(m alertMsg, l g.AlertLog, kind string) {
 		g.Cfg.Alert["EmailHost"] != "" && g.Cfg.Alert["RevcEmailList"] != "" {
 		go func() {
 			title := m.Title + " " + m.Link + " - ZENLENET PingMesh"
-			if err := SendMail(g.Cfg.Alert["SendEmailAccount"], g.Cfg.Alert["SendEmailPassword"],
+			if err := SendMail(g.Cfg.Alert["SendEmailUser"], g.Cfg.Alert["SendEmailAccount"], g.Cfg.Alert["SendEmailPassword"],
 				g.Cfg.Alert["EmailHost"], g.Cfg.Alert["RevcEmailList"], title, htmlMail(m, l)); err != nil {
 				seelog.Error("[func:NotifyAll] send mail error ", err)
 			}

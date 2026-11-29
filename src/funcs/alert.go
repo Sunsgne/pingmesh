@@ -487,8 +487,23 @@ func AlertStorage(t g.AlertLog) {
 	seelog.Info("[func:AlertStorage] ", "(", t.Logtime, ") AlertStorage on ", t.Targetname, " finish!")
 }
 
-// SendMail 发送邮件。端口465走隐式TLS(QQ/163/企业邮等), 其他端口走明文+STARTTLS
-func SendMail(user, pwd, host, to, subject, body string) error {
+// mailLoginAndFrom 分开 SMTP 登录账号和信头发件人。登录留空时用发件人登录，发件人留空时用登录账号。
+func mailLoginAndFrom(login, from string) (string, string) {
+	login = strings.TrimSpace(login)
+	from = strings.TrimSpace(from)
+	if login == "" {
+		login = from
+	}
+	if from == "" {
+		from = login
+	}
+	return login, from
+}
+
+// SendMail 发送邮件。端口465走隐式TLS(QQ/163/企业邮等), 其他端口走明文+STARTTLS。
+// user 是 SMTP 登录账号，from 是收件人看到的发件人；两者可以不同。
+func SendMail(user, from, pwd, host, to, subject, body string) error {
+	user, from = mailLoginAndFrom(user, from)
 	if len(strings.Split(host, ":")) == 1 {
 		host = host + ":25"
 	}
@@ -496,10 +511,10 @@ func SendMail(user, pwd, host, to, subject, body string) error {
 	hostOnly, port := parts[0], parts[1]
 	auth := smtp.PlainAuth("", user, pwd, hostOnly)
 	contentType := "Content-Type: text/html; charset=UTF-8"
-	msg := []byte("To: " + to + "\r\nFrom: " + user + "\r\nSubject: " + subject + "\r\nMIME-Version: 1.0\r\n" + contentType + "\r\n\r\n" + body)
+	msg := []byte("To: " + to + "\r\nFrom: " + from + "\r\nSubject: " + subject + "\r\nMIME-Version: 1.0\r\n" + contentType + "\r\n\r\n" + body)
 	sendTo := strings.Split(to, ";")
 	if port != "465" {
-		return smtp.SendMail(host, auth, user, sendTo, msg)
+		return smtp.SendMail(host, auth, from, sendTo, msg)
 	}
 	// 隐式 TLS (SMTPS)
 	conn, err := tls.Dial("tcp", host, &tls.Config{ServerName: hostOnly})
@@ -515,7 +530,7 @@ func SendMail(user, pwd, host, to, subject, body string) error {
 	if err = c.Auth(auth); err != nil {
 		return err
 	}
-	if err = c.Mail(user); err != nil {
+	if err = c.Mail(from); err != nil {
 		return err
 	}
 	for _, t := range sendTo {
