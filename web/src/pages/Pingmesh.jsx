@@ -3,7 +3,7 @@ import { Box, Button, Checkbox, GlobalStyles, Switch, TextField, ThemeProvider, 
 import { EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
 import PingChartDialog from '../components/PingChartDialog';
 import { useToast } from '../components/Feedback';
-import { delayLevel, delayRisePct, dlocal, fmtMs, fromInputTime, getJSON, meshQueryString, nodeName, sourceNodes } from '../api';
+import { delayLevel, delayRisePct, dlocal, fmtMs, fromInputTime, getJSON, meshQueryString, nodeName, proxyMeshUrl, runPool, sourceNodes } from '../api';
 import { mono, palette, shadowLg } from '../theme';
 
 const MOBILE = '@media (max-width:900px)';
@@ -263,42 +263,68 @@ export default function Pingmesh({ config }) {
   const { sources, targets } = useMemo(() => buildTopo(cfg, meshOnly), [cfg, meshOnly]);
 
   const loadSeq = useRef(0);
-  const load = useCallback((q = queryRef.current) => {
+  const loadCtrl = useRef(null);
+  const load = useCallback((q = queryRef.current, { refreshConfig = false } = {}) => {
     const my = ++loadSeq.current;
-    // 换了时间窗口就清掉旧矩阵, 避免新旧窗口的行混在一起
-    if (q !== queryRef.current) setMeshData({});
+    if (loadCtrl.current) loadCtrl.current.abort();
+    const ctrl = new AbortController();
+    loadCtrl.current = ctrl;
+    const windowChanged = q !== queryRef.current;
+    if (windowChanged) setMeshData({});
     queryRef.current = q;
     setLoading(true);
-    getJSON('/api/config.json').then((ncfg) => ncfg, () => cfgRef.current).then((c) => {
-      cfgRef.current = c;
-      setCfg(c);
+    const cfgPromise = refreshConfig
+      ? getJSON('/api/config.json', { signal: ctrl.signal }).then((ncfg) => { cfgRef.current = ncfg; setCfg(ncfg); return ncfg; }, () => cfgRef.current)
+      : Promise.resolve(cfgRef.current);
+    cfgPromise.then((c) => {
+      if (my !== loadSeq.current || ctrl.signal.aborted) return;
       const srcs = sourceNodes(c);
       if (srcs.length === 0) { setLoading(false); return; }
-      let pending = srcs.length;
-      const qs = meshQueryString(q.custom ? null : q.mins, q.custom);
-      // 1 天及以上的窗口聚合较久, 给到 30 秒, 否则节点会被误判为不可达
+      const mins = q.custom ? null : q.mins;
+      const longWin = !!q.custom || (q.mins || 0) >= 1440;
+      const qs = meshQueryString(mins, q.custom);
+      // 1 天及以上的窗口聚合较久, 同步给代理层传 t=30 避免被默认 5s 截断
       const baseTimeout = ((c.Base && c.Base.Timeout) || 5) * 1000;
-      const timeout = q.custom || q.mins >= 1440 ? Math.max(baseTimeout, 30000) : baseTimeout;
-      srcs.forEach((s) => {
+      const timeout = longWin ? Math.max(baseTimeout, 30000) : baseTimeout;
+      const proxySec = longWin ? 30 : 0;
+
+      // 整轮结果先在局部收集并做 150ms 节流合并提交，避免 18 次整表闪烁及新旧窗口混杂
+      const nextRows = {};
+      let flushTimer = null;
+      const flush = () => {
+        if (flushTimer) { clearTimeout(flushTimer); flushTimer = null; }
+        if (my !== loadSeq.current) return;
+        setMeshData((prev) => (windowChanged ? { ...nextRows } : { ...prev, ...nextRows }));
+        setRendered(true);
+      };
+      runPool(srcs, 6, async (s) => {
         const url = s.Addr === c.Addr
           ? '/api/pingmesh.json' + qs
-          : '/api/proxy.json?g=http://' + s.Addr + ':' + c.Port + '/api/pingmesh.json' + qs.replace(/&/g, '%26');
-        getJSON(url, { timeout })
-          .then((row) => row, () => ({ error: true }))
-          .then((row) => {
-            if (my !== loadSeq.current) return;
-            pending--;
-            setMeshData((m) => ({ ...m, [s.Addr]: row }));
-            setRendered(true);
-            if (pending === 0) setLoading(false);
-          });
+          : proxyMeshUrl(s.Addr, c.Port, mins, q.custom, proxySec);
+        let row;
+        try {
+          row = await getJSON(url, { timeout, signal: ctrl.signal });
+        } catch (e) {
+          if (e && e.name === 'AbortError' && ctrl.signal.aborted) return;
+          row = { error: true };
+        }
+        if (my !== loadSeq.current) return;
+        nextRows[s.Addr] = row;
+        if (!flushTimer) flushTimer = setTimeout(flush, 150);
+      }, { signal: ctrl.signal }).then(() => {
+        if (my !== loadSeq.current) return;
+        flush();
+        setLoading(false);
       });
     });
   }, []);
   const loadRef = useRef(load);
   loadRef.current = load;
 
-  useEffect(() => { load(); }, [load]);
+  useEffect(() => {
+    load();
+    return () => { if (loadCtrl.current) loadCtrl.current.abort(); };
+  }, [load]);
 
   useEffect(() => {
     try { localStorage.setItem('mesh-zoom', zoom); } catch (e) { /* 隐私模式 */ }
@@ -388,9 +414,10 @@ export default function Pingmesh({ config }) {
   };
 
   const cellPx = fit ? fit.cell : 96;
-  let stTotal = 0; let stOk = 0; let stBad = 0; let stSum = 0; let stCnt = 0;
+  let stTotal = 0; let stOk = 0; let stBad = 0; let stSum = 0; let stCnt = 0; let stFailNodes = 0;
   const rows = sources.map((s) => {
     const row = meshData[s.Addr];
+    if (row && row.error) stFailNodes++;
     const monitoredList = ((cfg.Network || {})[s.Addr] || {}).Ping || [];
     const cells = targets.map((t) => {
       if (t === s.Addr) return <td key={t}><div className="mesh-cell self" title="自身" /></td>;
@@ -444,6 +471,7 @@ export default function Pingmesh({ config }) {
           <div className="ms ok"><b>{stats.ok}</b>正常</div>
           <div className="ms bad"><b>{stats.bad}</b>异常</div>
           <div className="ms accent"><b>{stats.avg}</b>全网平均延迟</div>
+          {stFailNodes > 0 && <div className="ms bad"><b>{stFailNodes}</b>不可达源</div>}
           <Box sx={{ flex: 1 }} />
           <Box component="span" sx={{ alignSelf: 'center' }}>{loading && <Spinner />}</Box>
         </Box>
@@ -458,7 +486,7 @@ export default function Pingmesh({ config }) {
               <Switch checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} disableRipple sx={switchSx} />
               自动刷新
             </Box>
-            <Button size="small" variant="outlined" sx={btnSx} onClick={() => load()}>刷新</Button>
+            <Button size="small" variant="outlined" sx={btnSx} onClick={() => load(queryRef.current, { refreshConfig: true })}>刷新</Button>
             <Button size="small" variant="outlined" sx={btnSx} title="投屏到监控大屏, ESC 退出" onClick={toggleFs}>
               {isFs ? '✖ 退出全屏' : '⛶ 全屏'}
             </Button>

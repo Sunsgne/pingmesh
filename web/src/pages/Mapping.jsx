@@ -1,9 +1,10 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { Box, Button, Chip, Stack, Table, TableBody, TableCell, TableHead, TableRow, TextField, Typography } from '@mui/material';
 import EChart from '../components/EChart';
-import { Badge, EmptyState, Panel, Spinner } from '../components/ui';
+import { Badge, EmptyState, Panel, ResponsiveTable, Spinner } from '../components/ui';
 import { useToast } from '../components/Feedback';
-import { delayLevel, fromInputTime, getJSON, sourceNodes } from '../api';
+import { delayLevel, ensureScript, fromInputTime, getJSON, sourceNodes } from '../api';
+import { useApp } from '../boot';
 import { mono, palette } from '../theme';
 
 const UNREACH = 1999; // 探测端约定: 不可达时延迟为 2000ms
@@ -118,7 +119,7 @@ function LevelBadge({ v, base }) {
   const lvl = delayLevel(v, 0, base || 0);
   if (lvl <= 1) return <Badge tone="green" dot>正常</Badge>;
   if (lvl === 2) return <Badge tone="yellow">升高≥10%</Badge>;
-  if (lvl === 3) return <Badge tone="yellow">升高≥20%</Badge>;
+  if (lvl === 3) return <Badge tone="orange">升高≥20%</Badge>;
   return <Badge tone="red" dot>升高≥30%</Badge>;
 }
 
@@ -135,6 +136,7 @@ const chipSx = (active) => ({
 const escHtml = (v) => String(v == null ? '' : v).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
 
 export default function Mapping({ config: cfg }) {
+  const { navigate } = useApp();
   const disabled = !!(cfg.Base && cfg.Base.Chinamap === 0);
   if (disabled) {
     return (
@@ -142,7 +144,13 @@ export default function Mapping({ config: cfg }) {
         <EmptyState icon="🌍">
           全球延迟功能已关闭<br />
           <Typography component="span" sx={{ color: palette.text3, fontSize: 12.5 }}>管理员可在「系统配置 - 基础设置」中开启</Typography>
-          <Box sx={{ mt: 2 }}><Button variant="outlined" href="config.html" sx={{ py: '8px', lineHeight: 1.2 }}>前往系统配置</Button></Box>
+          <Box sx={{ mt: 2 }}>
+            <Button variant="outlined" href="/config.html"
+              onClick={(e) => { if (!e.metaKey && !e.ctrlKey) { e.preventDefault(); navigate('/config.html'); } }}
+              sx={{ py: '8px', lineHeight: 1.2 }}>
+              前往系统配置
+            </Button>
+          </Box>
         </EmptyState>
       </Panel>
     );
@@ -156,6 +164,7 @@ function MappingView({ cfg }) {
   const [agent, setAgent] = useState(cfg.Addr);
   const [pick, setPick] = useState('');
   const [loading, setLoading] = useState(false);
+  const [mapReady, setMapReady] = useState(false);
   const [data, setData] = useState(null);
   const [activeLine, setActiveLine] = useState(null);
   const [listShown, setListShown] = useState(false);
@@ -207,12 +216,17 @@ function MappingView({ cfg }) {
   };
 
   useEffect(() => {
+    let alive = true;
+    ensureScript('/assets/js/echarts.min.js')
+      .then(() => ensureScript('/assets/js/world.js'))
+      .then(() => { if (alive) setMapReady(true); })
+      .catch(() => { if (alive) toast('世界地图脚本加载失败', 'err'); });
     load('');
     // 定时只刷新数据, 不整页重载: 保留所选节点、线路和搜索条件, 也不用每分钟重新下载 1MB 的地图脚本
     const t = setInterval(() => {
       if (!document.hidden && !historyRef.current) load('');
     }, ((cfg.Base && cfg.Base.Refresh) || 1) * 60 * 1000);
-    return () => clearInterval(t);
+    return () => { alive = false; clearInterval(t); };
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const option = useMemo(() => mapOption(data, activeLine), [data, activeLine]);
@@ -296,7 +310,7 @@ function MappingView({ cfg }) {
               ))}
             </Stack>
           </Stack>
-          <EChart ref={chartRef} option={option} height={560} />
+          {mapReady ? <EChart ref={chartRef} option={option} height={560} /> : <Box sx={{ height: 560, display: 'grid', placeItems: 'center', color: palette.text3, fontSize: 13 }}><Spinner /> 正在加载全球地图...</Box>}
           <Box sx={{
             display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', fontSize: 12, color: palette.text2,
             pt: '4px', borderTop: '1px solid #f1f5f9', mt: '14px', [MOBILE]: { gap: '10px' },
@@ -320,7 +334,7 @@ function MappingView({ cfg }) {
             sx={{ width: 240, maxWidth: '100%', '& .MuiOutlinedInput-input': { p: '9px 12px', fontSize: 13.5 } }} />
         )}
       >
-        <Box sx={{ overflowX: 'auto' }}>
+        <ResponsiveTable>
           <Table>
             <TableHead>
               <TableRow>
@@ -352,7 +366,7 @@ function MappingView({ cfg }) {
               })}
             </TableBody>
           </Table>
-        </Box>
+        </ResponsiveTable>
         {listShown && rows.length === 0 && (
           <EmptyState icon="🌍">没有匹配的地区，请调整搜索条件或在「系统配置 - 全球延迟」中添加探测点</EmptyState>
         )}

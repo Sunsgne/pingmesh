@@ -12,6 +12,32 @@ export function lossTone(v) {
   return 'green';
 }
 
+// 迷你卡片并发池(上限 6)，避免 17+ 张卡片同时扇出代理请求挤爆连接池
+const CARD_MAX = 6;
+let cardActive = 0;
+const cardQueue = [];
+function enqueueCardFetch(url, signal) {
+  return new Promise((resolve, reject) => {
+    if (signal && signal.aborted) { reject(Object.assign(new Error('Aborted'), { name: 'AbortError' })); return; }
+    const job = { url, signal, resolve, reject };
+    const pump = () => {
+      while (cardActive < CARD_MAX && cardQueue.length) {
+        const next = cardQueue.shift();
+        if (next.signal && next.signal.aborted) {
+          next.reject(Object.assign(new Error('Aborted'), { name: 'AbortError' }));
+          continue;
+        }
+        cardActive++;
+        getJSON(next.url, { timeout: 20000, signal: next.signal })
+          .then(next.resolve, next.reject)
+          .finally(() => { cardActive--; pump(); });
+      }
+    };
+    cardQueue.push(job);
+    pump();
+  });
+}
+
 /** 迷你曲线卡片(概览/反向 Ping 共用), 对应旧版 .ping-card */
 export function PingCard({ title, target, apiurl, range, onOpen }) {
   const [data, setData] = useState(null);
@@ -19,12 +45,16 @@ export function PingCard({ title, target, apiurl, range, onOpen }) {
   const [asn, setAsn] = useState(null);
 
   useEffect(() => {
+    const ctrl = new AbortController();
     let alive = true;
     setFailed(false);
-    getJSON(pingUrlWithRange(apiurl, range.start, range.end))
+    enqueueCardFetch(pingUrlWithRange(apiurl, range.start, range.end), ctrl.signal)
       .then((d) => alive && setData(d))
-      .catch(() => alive && setFailed(true));
-    return () => { alive = false; };
+      .catch((e) => {
+        if (!alive || (e && e.name === 'AbortError')) return;
+        setFailed(true);
+      });
+    return () => { alive = false; ctrl.abort(); };
   }, [apiurl, range.start, range.end]);
 
   useEffect(() => {
@@ -79,4 +109,3 @@ export const cardGrid = {
   display: 'grid', gap: 2, gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 340px), 1fr))',
   '@media (max-width:720px)': { gap: 1.5 },
 };
-

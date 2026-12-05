@@ -1,8 +1,9 @@
-import { useRef, useState } from 'react';
-import { Box, Card, Tab, Tabs } from '@mui/material';
+import { useEffect, useRef, useState } from 'react';
+import { Box, Button, Card, Tab, Tabs } from '@mui/material';
 import { EmptyState } from '../components/ui';
 import { useConfirm, useToast } from '../components/Feedback';
 import { getJSON } from '../api';
+import { useApp } from '../boot';
 import { palette } from '../theme';
 import { collectFromForms, deepCopy, fillForm } from './config/logic';
 import { postJq } from './config/post';
@@ -38,6 +39,7 @@ const bodySx = { p: '18px', '@media (max-width:900px)': { p: '14px' } };
 function ConfigEditor({ config }) {
   const toast = useToast();
   const confirm = useConfirm();
+  const { setNavGuard, updateConfig } = useApp();
   const init = useRef(null);
   if (!init.current) init.current = initState(config);
   const cfgRef = useRef(init.current.cfg);
@@ -50,14 +52,32 @@ function ConfigEditor({ config }) {
   const [nodesReach, setNodesReach] = useState(0);
   const [gmReach, setGmReach] = useState(0);
   const [saving, setSaving] = useState(false);
+  const [dirty, setDirty] = useState(false);
+  const [conflictMsg, setConflictMsg] = useState('');
   const cfg = cfgRef.current;
+
+  useEffect(() => {
+    setNavGuard(dirty ? () => '当前配置有未保存的修改，确定放弃修改并离开吗？' : null);
+    return () => setNavGuard(null);
+  }, [dirty, setNavGuard]);
+
+  useEffect(() => {
+    if (!dirty) return undefined;
+    const onBeforeUnload = (e) => { e.preventDefault(); e.returnValue = ''; };
+    window.addEventListener('beforeunload', onBeforeUnload);
+    return () => window.removeEventListener('beforeunload', onBeforeUnload);
+  }, [dirty]);
 
   // bump: 仅重绘(对应旧版改了 cfg 但未重新渲染列表的场景, 保留勾选状态);
   // nodesChanged / gmChanged: 对应旧版 renderNodes() / renderGmap(), 会清空勾选并刷新 ASN/可达状态
   const bump = () => setVer((v) => v + 1);
-  const nodesChanged = () => setNodesVer((v) => v + 1);
-  const gmChanged = () => setGmVer((v) => v + 1);
-  const setF = (k, v) => setForm((f) => ({ ...f, [k]: v }));
+  const markDirty = () => { setDirty(true); setConflictMsg(''); };
+  const bumpDirty = () => { markDirty(); bump(); };
+  const nodesChanged = () => { setNodesVer((v) => v + 1); };
+  const nodesDirty = () => { markDirty(); nodesChanged(); };
+  const gmChanged = () => { setGmVer((v) => v + 1); };
+  const gmDirty = () => { markDirty(); gmChanged(); };
+  const setF = (k, v) => { markDirty(); setForm((f) => ({ ...f, [k]: v })); };
   const fill = () => {
     setForm(fillForm(cfgRef.current));
     nodesChanged();
@@ -79,8 +99,13 @@ function ConfigEditor({ config }) {
   const reloadCfg = () => {
     getJSON('/api/config.json').then((ncfg) => {
       cfgRef.current = deepCopy(ncfg);
+      setDirty(false);
+      setConflictMsg('');
+      setRaw(JSON.stringify(cfgRef.current, null, 2));
       fill();
-    }).catch(() => {});
+      updateConfig(ncfg);
+      toast('已拉取最新配置', 'ok');
+    }).catch(() => toast('拉取最新配置失败', 'err'));
   };
 
   const formatRaw = () => {
@@ -100,15 +125,21 @@ function ConfigEditor({ config }) {
       return;
     }
     setSaving(true);
+    setConflictMsg('');
     postJq('/api/saveconfig.json', { config: JSON.stringify(finalCfg) }).then((res) => {
       if (res.status === 'true') {
         toast('配置保存成功', 'ok');
         // 保存后版本号已变, 页面副本要跟上, 否则下一次保存会被当作过期副本拒绝
         if (res.epoch) finalCfg.Mode = { ...(finalCfg.Mode || {}), Epoch: res.epoch };
         cfgRef.current = finalCfg;
+        setDirty(false);
+        setConflictMsg('');
         fill();
+        updateConfig(deepCopy(finalCfg));
       } else {
-        toast(res.info || '保存失败', 'err');
+        const msg = res.info || '保存失败';
+        toast(msg, 'err');
+        if (res.conflict === 'true' || /过期|版本|更新/.test(msg)) setConflictMsg(msg);
       }
     }).catch(() => toast('保存请求失败', 'err')).finally(() => setSaving(false));
   };
@@ -135,20 +166,33 @@ function ConfigEditor({ config }) {
       <Pane show={tab === 'basic'} sx={{ ...bodySx, maxWidth: 760 }}><BasicTab form={form} setF={setF} toast={toast} /></Pane>
       <Pane show={tab === 'auth'} sx={{ ...bodySx, maxWidth: 760 }}><AuthTab form={form} setF={setF} /></Pane>
       <Pane show={tab === 'nodes'}>
-        <NodesTab {...common} ver={nodesVer} onChanged={nodesChanged} active={tab === 'nodes'} reachSeq={nodesReach} />
+        <NodesTab {...common} ver={nodesVer} onChanged={nodesDirty} active={tab === 'nodes'} reachSeq={nodesReach} />
       </Pane>
       <Pane show={tab === 'join'} sx={{ ...bodySx, maxWidth: 820 }}>
         <JoinTab {...common} form={form} setF={setF} onReload={reloadCfg} />
       </Pane>
-      <Pane show={tab === 'alert'} sx={bodySx}><AlertTab {...common} form={form} setF={setF} onChanged={bump} /></Pane>
+      <Pane show={tab === 'alert'} sx={bodySx}><AlertTab {...common} form={form} setF={setF} onChanged={bumpDirty} /></Pane>
       <Pane show={tab === 'chinamap'}>
-        <GmapTab {...common} ver={gmVer} onChanged={gmChanged} active={tab === 'chinamap'} reachSeq={gmReach} />
+        <GmapTab {...common} ver={gmVer} onChanged={gmDirty} active={tab === 'chinamap'} reachSeq={gmReach} />
       </Pane>
       <Pane show={tab === 'raw'} sx={bodySx}>
         <Box sx={{ color: palette.text3, mb: 2, fontSize: 13 }}>直接编辑完整配置 JSON（保存时以此为准，请谨慎修改）</Box>
-        <TextArea rows={24} value={raw} onChange={setRaw} id="f-raw" />
+        <TextArea rows={24} value={raw} onChange={(v) => { markDirty(); setRaw(v); }} id="f-raw" />
         <Box sx={{ mt: 1 }}><Btn sm onClick={formatRaw}>格式化</Btn></Box>
       </Pane>
+
+      {conflictMsg && (
+        <Box sx={{
+          mx: '18px', mt: 2, px: 1.75, py: 1.25, borderRadius: 1.5, bgcolor: '#fffbeb', border: '1px solid #fde68a',
+          color: '#92400e', fontSize: 13, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap',
+        }}>
+          <span>{conflictMsg}</span>
+          <Button size="small" variant="outlined" onClick={reloadCfg}
+            sx={{ py: '3px', px: 1.5, fontSize: 12.5, color: '#92400e', borderColor: '#f59e0b' }}>
+            重新拉取最新配置
+          </Button>
+        </Box>
+      )}
 
       <Box sx={{
         position: 'sticky', bottom: 0, zIndex: 30, display: 'flex', alignItems: 'center', gap: '12px', flexWrap: 'wrap',
@@ -156,6 +200,7 @@ function ConfigEditor({ config }) {
         border: `1px solid ${palette.border}`, borderRadius: '12px', boxShadow: '0 -8px 24px rgba(15,23,42,.06)',
       }}>
         <Btn primary disabled={saving} onClick={save}>{saving ? '保存中...' : '保存配置'}</Btn>
+        {dirty && <Box component="span" sx={{ fontSize: 12.5, color: '#b45309', fontWeight: 600 }}>有未保存的修改</Box>}
         <Box component="span" sx={{ fontSize: 12.5, color: palette.text3 }}>保存后约 1 分钟内生效；互 PING 节点会按各自配置同步</Box>
       </Box>
     </Card>

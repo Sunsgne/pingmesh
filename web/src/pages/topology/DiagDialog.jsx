@@ -112,20 +112,24 @@ export default function DiagDialog({ diag, range, selfAddr, port, onClose }) {
 
   useEffect(() => {
     if (!diag) return undefined;
+    const ctrl = new AbortController();
     let alive = true;
     setRes({ loading: true });
     let qs = '?target=' + encodeURIComponent(diag.to);
     if (range && range.start && range.end) qs += '&start=' + encodeURIComponent(range.start) + '&end=' + encodeURIComponent(range.end);
     const url = diag.from === selfAddr ? '/api/alertdiag.json' + qs : proxy(diag.from, port, '/api/alertdiag.json' + nestedQs('x', qs));
-    getJSON(url)
+    getJSON(url, { timeout: 15000, signal: ctrl.signal })
       .then((d) => {
         if (!alive) return;
         if (d.status !== 'true') setRes({ msg: d.info || '查询失败' });
         else setRes({ data: d });
       })
-      .catch(() => alive && setRes({ msg: '源节点不可达' }));
-    return () => { alive = false; };
-  }, [diag, selfAddr, port]); // eslint-disable-line react-hooks/exhaustive-deps
+      .catch((e) => {
+        if (!alive || (e && e.name === 'AbortError')) return;
+        setRes({ msg: '源节点不可达' });
+      });
+    return () => { alive = false; ctrl.abort(); };
+  }, [diag, range?.start, range?.end, selfAddr, port]);
 
   return (
     <Dialog open={!!diag} onClose={onClose} fullWidth maxWidth={false} PaperProps={{ sx: { maxWidth: 580 } }}>

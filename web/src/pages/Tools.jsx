@@ -1,4 +1,4 @@
-import { useMemo, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box, Button, Checkbox, Dialog, DialogContent, DialogTitle, IconButton, MenuItem, Table, TableBody, TableCell,
   TableHead, TableRow, TextField, Typography,
@@ -7,7 +7,7 @@ import CloseIcon from '@mui/icons-material/Close';
 import { Badge, Panel, Spinner, ToolbarBox, ToolbarLabel, ResponsiveTable } from '../components/ui';
 import MtrTable from '../components/MtrTable';
 import { useToast } from '../components/Feedback';
-import { fmtLossPct, getText, HttpError } from '../api';
+import { fmtLossPct, getText, HttpError, runPool } from '../api';
 import { mono, palette } from '../theme';
 
 const TYPE_META = {
@@ -122,39 +122,44 @@ export default function Tools({ config: cfg }) {
     setChecked(next);
   };
 
+  const runCtrl = useRef(null);
+  useEffect(() => () => { if (runCtrl.current) runCtrl.current.abort(); }, []);
   const run = () => {
     const t = target.trim();
     const ttype = type;
     if (!t) { toast('请输入检测目标', 'err'); return; }
+    if (runCtrl.current) runCtrl.current.abort();
+    const ctrl = new AbortController();
+    runCtrl.current = ctrl;
     const seq = ++runSeq.current;
-    const timeout = ttype === 'mtr' ? 90000 : 35000;
-    const proxyT = ttype === 'mtr' ? 80 : 30;
+    const timeout = ttype === 'mtr' ? 92000 : 35000;
+    const proxyT = ttype === 'mtr' ? 85 : 30;
+    const selected = [];
     nodes.forEach((n) => {
       const k = keyOf(n);
       if (!isChecked(k)) {
         setRows((r) => ({ ...r, [k]: { ...(r[k] || {}), state: 'skip' } }));
-        return;
+      } else {
+        setRow(k, { state: 'run' });
+        selected.push(k);
       }
-      setRow(k, { state: 'run' });
-      const url = '/api/proxy.json?t=' + proxyT + '&g=http://' + k + '/api/tools.json?t=' + encodeURIComponent(encodeURIComponent(t)) + '%26type=' + ttype;
-      getText(url, { timeout })
-        .then((text) => {
-          let res;
-          try { res = JSON.parse(text); } catch (e) { throw new HttpError(200, text); }
-          return res;
-        })
-        .then((res) => {
-          if (seq !== runSeq.current) return;
-          if (res.status !== 'true') setRow(k, { state: 'bad', msg: res.error });
-          else if (ttype === 'tcp' && res.error) setRow(k, { state: 'bad', msg: res.error, res });
-          else setRow(k, { state: 'ok', res });
-        })
-        .catch((e) => {
-          if (seq !== runSeq.current) return;
-          const msg = e && e.name === 'AbortError' ? 'timeout' : (e && e.body) || (e && e.message) || '';
-          setRow(k, { state: 'fail', msg });
-        });
     });
+    runPool(selected, 6, async (k) => {
+      const url = '/api/proxy.json?t=' + proxyT + '&g=http://' + k + '/api/tools.json?t=' + encodeURIComponent(encodeURIComponent(t)) + '%26type=' + ttype;
+      try {
+        const text = await getText(url, { timeout, signal: ctrl.signal });
+        let res;
+        try { res = JSON.parse(text); } catch (e) { throw new HttpError(200, text); }
+        if (seq !== runSeq.current) return;
+        if (res.status !== 'true') setRow(k, { state: 'bad', msg: res.error });
+        else if (ttype === 'tcp' && res.error) setRow(k, { state: 'bad', msg: res.error, res });
+        else setRow(k, { state: 'ok', res });
+      } catch (e) {
+        if (seq !== runSeq.current || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
+        const msg = e && e.name === 'AbortError' ? 'timeout' : (e && e.body) || (e && e.message) || '';
+        setRow(k, { state: 'fail', msg });
+      }
+    }, { signal: ctrl.signal });
   };
 
   const colCnt = meta.cols.length - 1;

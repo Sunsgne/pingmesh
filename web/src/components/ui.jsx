@@ -8,6 +8,7 @@ const TONE = {
   green: [palette.greenSoft, '#047857'],
   red: [palette.redSoft, '#b91c1c'],
   yellow: [palette.yellowSoft, '#b45309'],
+  orange: ['#ffedd5', '#c2410c'],
   gray: ['#f1f5f9', palette.text2],
   indigo: [palette.primarySoft, palette.primary],
 };

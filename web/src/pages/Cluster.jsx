@@ -2,7 +2,7 @@ import { useCallback, useEffect, useRef, useState } from 'react';
 import { Box, Button, Switch, Table, TableBody, TableCell, TableHead, TableRow, TextField, Typography } from '@mui/material';
 import { Badge, EmptyState, Hint, Panel, Spinner, StatCard, ResponsiveTable } from '../components/ui';
 import { gridCols } from '../components/PingCard';
-import { useToast } from '../components/Feedback';
+import { useConfirm, useToast } from '../components/Feedback';
 import { getJSON, postForm } from '../api';
 import { mono, palette } from '../theme';
 
@@ -107,6 +107,7 @@ function ClusterAdmin({ config }) {
   const [saving, setSaving] = useState(false);
   const loadingRef = useRef(false);
   const alive = useRef(true);
+  const confirm = useConfirm();
   const [conflicts, setConflicts] = useState([]);
   const [conflictBusy, setConflictBusy] = useState(false);
   const loadConflicts = useCallback(() => {
@@ -114,9 +115,16 @@ function ClusterAdmin({ config }) {
       .then((r) => { if (alive.current && r && r.status === 'true') setConflicts(r.conflicts || []); })
       .catch(() => { /* 旧版本后端没有该接口 */ });
   }, []);
-  const onConflict = (action, c) => {
-    if (action === 'restore' && !window.confirm('重新发布本节点被覆盖的版本？\n\n这会作为一次新的修改同步到全网，覆盖对方节点的这次改动（' +
-      (c.sections || []).map((k) => SECTION_NAMES[k] || k).join('、') + '）。')) return;
+  const onConflict = async (action, c) => {
+    if (action === 'restore') {
+      const ok = await confirm(
+        '重新发布被覆盖的版本',
+        '这会作为一次新的修改同步到全网，覆盖对方节点的这次改动（' +
+          (c.sections || []).map((k) => SECTION_NAMES[k] || k).join('、') + '）。',
+        { okText: '重新发布', danger: true },
+      );
+      if (!ok) return;
+    }
     setConflictBusy(true);
     postForm('/api/cluster/conflicts.json', { action, id: c.id })
       .then((r) => {

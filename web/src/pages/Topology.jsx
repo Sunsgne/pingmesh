@@ -6,7 +6,8 @@ import {
 import { Badge, EmptyState, Mono, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
 import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
 import EChart from '../components/EChart';
-import { asnLookup, getJSON, proxyTopologyUrl, rangeQueryString } from '../api';
+import { asnLookup, getJSON, proxyTopologyUrl, rangeQueryString, runPool } from '../api';
+import { useApp } from '../boot';
 import { palette } from '../theme';
 import { applyStatus, baseOption, buildGraph, buildModel } from './topology/graph';
 import DiagDialog from './topology/DiagDialog';
@@ -91,6 +92,7 @@ export default function Topology({ config: cfg }) {
   const [diag, setDiag] = useState(null);
   const lastGood = useRef({ data: [], links: [] });
 
+  const { navigate } = useApp();
   const sources = useMemo(() => Object.keys(model.nodes).filter((a) => model.nodes[a].source), [model]);
 
   const update = (patch) => {
@@ -101,22 +103,27 @@ export default function Topology({ config: cfg }) {
     });
   };
 
-  /* ----- 探测节点状态: 每个探测节点的 topology.json(所选时间窗口) ----- */
+  /* ----- 探测节点状态: 每个探测节点的 topology.json(所选时间窗口), 并发限流 + 取消 ----- */
   useEffect(() => {
     if (empty) return undefined;
+    const ctrl = new AbortController();
     let alive = true;
     const init = {};
     sources.forEach((a) => { init[a] = { st: 'pending' }; });
     setStatus(init);
     const range = tw.range;
-    const timeout = ((cfg.Base || {}).Timeout || 5) * 1000;
-    sources.forEach((addr) => {
+    const timeout = Math.max(((cfg.Base || {}).Timeout || 5) * 1000, 10000);
+    runPool(sources, 6, async (addr) => {
       const url = addr === cfg.Addr ? '/api/topology.json' + rangeQueryString(range) : proxyTopologyUrl(addr, cfg.Port, range);
-      getJSON(url, { timeout })
-        .then((data) => alive && setStatus((s) => ({ ...s, [addr]: { st: 'ok', data } })))
-        .catch(() => alive && setStatus((s) => ({ ...s, [addr]: { st: 'fail' } })));
-    });
-    return () => { alive = false; };
+      try {
+        const data = await getJSON(url, { timeout, signal: ctrl.signal });
+        if (alive) setStatus((s) => ({ ...s, [addr]: { st: 'ok', data } }));
+      } catch (e) {
+        if (!alive || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
+        setStatus((s) => ({ ...s, [addr]: { st: 'fail' } }));
+      }
+    }, { signal: ctrl.signal });
+    return () => { alive = false; ctrl.abort(); };
   }, [tw.range]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 自动刷新链路状态(只重新拉数据, 不整页重载, 诊断弹窗和筛选保持不变)
@@ -175,11 +182,29 @@ export default function Topology({ config: cfg }) {
 
   const grouped = state.view === 'group';
   const nodeOptions = useMemo(() => [''].concat(model.nodeOpts.map((o) => o.addr)), [model]);
+  const failCount = sources.filter((a) => status[a] && status[a].st === 'fail').length;
+  const staleBanner = !empty && (graph.error || failCount > 0);
   const overlayText = graph.error || (shown.data && shown.data.length === 0 ? '当前筛选条件下没有匹配的节点 / 链路' : '');
 
   return (
     <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 280px', gap: 2, alignItems: 'start', [NARROW]: { gridTemplateColumns: '1fr' } }}>
       <Panel title="拓扑" sub="实线 = 正常，红色虚线 = 告警；点击连线查看诊断 · 链路颜色按所选时间窗口内的告警判定" sx={{ minWidth: 0 }}>
+        {staleBanner && (
+          <Box sx={{
+            mb: 1.5, px: 1.5, py: 1, borderRadius: 1.5, bgcolor: '#fffbeb', border: '1px solid #fde68a',
+            color: '#92400e', fontSize: 12.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap',
+          }}>
+            <span>
+              {graph.error
+                ? '拓扑渲染数据过期（当前沿用上次有效视图）'
+                : `${failCount} / ${sources.length} 个探测节点状态拉取失败，图中部分连线可能不是最新状态`}
+            </span>
+            <Button size="small" variant="outlined" onClick={() => tw.refresh()}
+              sx={{ py: '2px', px: 1.25, fontSize: 12, minWidth: 0, color: '#92400e', borderColor: '#f59e0b' }}>
+              立即重试
+            </Button>
+          </Box>
+        )}
         <ToolbarBox>
           <TimeToolbar tw={tw} inline sx={{ flex: '1 1 auto', minWidth: 0 }} />
           <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ minWidth: 0 }}>
@@ -271,7 +296,8 @@ export default function Topology({ config: cfg }) {
             </tbody>
           </Box>
         </Panel>
-        <Button component="a" href="alerts.html" variant="outlined" fullWidth sx={{ py: '8px', fontSize: 13.5 }}>
+        <Button component="a" href="/alerts.html" onClick={(e) => { if (!e.metaKey && !e.ctrlKey) { e.preventDefault(); navigate('/alerts.html'); } }}
+          variant="outlined" fullWidth sx={{ py: '8px', fontSize: 13.5 }}>
           查看报警记录 →
         </Button>
       </Box>

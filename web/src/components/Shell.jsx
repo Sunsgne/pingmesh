@@ -75,11 +75,20 @@ function PasswordDialog({ open, onClose }) {
   );
 }
 
-function Sidebar({ page, isAdmin, cfg, onNavigate, collapsed = false, onToggle }) {
+function Sidebar({ page, isAdmin, cfg, onNavigate, onRoute, collapsed = false, onToggle }) {
   const brand = cfg.Brand || {};
   const name = brand.Name || 'ZENLENET';
   const slogan = brand.Slogan || 'PingMesh 网络质量监控';
   const hideMapping = cfg.Base && cfg.Base.Chinamap === 0;
+  const handleLink = (e, href) => {
+    if (onRoute && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
+      e.preventDefault();
+      onNavigate && onNavigate();
+      onRoute(href);
+      return;
+    }
+    onNavigate && onNavigate();
+  };
   return (
     <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', bgcolor: palette.sidebarBg, boxShadow: 'inset -1px 0 0 rgba(255,255,255,.03)' }}>
       <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, px: collapsed ? 0 : 2.5, pt: 2.5, pb: 2, color: '#fff', justifyContent: collapsed ? 'center' : 'flex-start' }}>
@@ -101,7 +110,7 @@ function Sidebar({ page, isAdmin, cfg, onNavigate, collapsed = false, onToggle }
               : <Typography key={n.group} sx={{ fontSize: 11, lineHeight: 1.2, letterSpacing: '.12em', color: '#475569', px: 1.25, pt: 2, pb: 0.75 }}>{n.group}</Typography>
           ) : (
             <Tooltip key={n.id} title={collapsed ? n.title : ''} placement="right" arrow disableInteractive>
-            <ListItemButton component="a" href={n.href} selected={n.id === page} onClick={onNavigate} aria-label={n.title}
+            <ListItemButton component="a" href={n.href} selected={n.id === page} onClick={(e) => handleLink(e, n.href)} aria-label={n.title}
               sx={{
                 borderRadius: '8px', my: '2px', px: 1.25, py: '9px', gap: 1.25, color: palette.sidebarText, fontSize: 13.5,
                 justifyContent: collapsed ? 'center' : 'flex-start',
@@ -132,7 +141,7 @@ function Sidebar({ page, isAdmin, cfg, onNavigate, collapsed = false, onToggle }
   );
 }
 
-export default function Shell({ page, title, user, config, children }) {
+export default function Shell({ page, title, user, config, onRoute, children }) {
   const compact = useMediaQuery('(max-width:900px)');
   const [navOpen, setNavOpen] = useState(false);
   const [menu, setMenu] = useState(null);
@@ -155,7 +164,7 @@ export default function Shell({ page, title, user, config, children }) {
           width: compact ? 0 : navW, flexShrink: 0, transition: 'width .2s ease',
           '& .MuiDrawer-paper': { width: compact ? DRAWER : navW, border: 'none', borderRadius: 0, bgcolor: palette.sidebarBg, overflowX: 'hidden', transition: 'width .2s ease' },
         }}>
-        <Sidebar page={page} isAdmin={isAdmin} cfg={config} onNavigate={() => setNavOpen(false)} collapsed={rail} onToggle={compact ? null : toggleRail} />
+        <Sidebar page={page} isAdmin={isAdmin} cfg={config} onNavigate={() => setNavOpen(false)} onRoute={onRoute} collapsed={rail} onToggle={compact ? null : toggleRail} />
       </Drawer>
       <Box sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
         <AppBar position="sticky" elevation={0} color="inherit" sx={{
