@@ -141,6 +141,8 @@ func writeMetrics(b *strings.Builder) {
 	emitTargetInt("pingmesh_probe_recv_packets", "每目标本轮收包数", func(r g.ProbeResult) int { return r.St.RevcPk })
 
 	// 告警
+	mHelp(b, "pingmesh_alert_enabled", "全局告警通知总开关状态(1=开启, 0=暂停)", "gauge")
+	mGauge(b, "pingmesh_alert_enabled", bool01(g.AlertEnabled()))
 	mHelp(b, "pingmesh_alert_open_events", "当前未恢复告警事件数", "gauge")
 	mGauge(b, "pingmesh_alert_open_events", float64(funcs.OpenEventCount()))
 

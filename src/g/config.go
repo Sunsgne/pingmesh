@@ -67,6 +67,12 @@ func GetBaseInt(key string) int {
 	return v
 }
 
+// AlertEnabled 返回全局告警通知总开关状态(默认开启; Base.Alertenabled == -1 时全局暂停所有对外通知)。
+// 暂停期间故障检测与事件记录照常留痕, 仅抑制邮件与各通道推送; 单通道配置与「发送测试」不受影响。
+func AlertEnabled() bool {
+	return GetBaseInt("Alertenabled") != -1
+}
+
 // SnapshotSelfCfg 线程安全读取本节点成员配置快照
 func SnapshotSelfCfg() NetworkMember {
 	CfgLock.RLock()

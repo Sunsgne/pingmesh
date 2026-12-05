@@ -1,12 +1,12 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, Link, MenuItem,
-  Radio, RadioGroup, Table, TableBody, TableCell, TableHead, TableRow, TextField, ToggleButton, ToggleButtonGroup, Typography,
+  Radio, RadioGroup, Switch, Table, TableBody, TableCell, TableHead, TableRow, TextField, ToggleButton, ToggleButtonGroup, Typography,
 } from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
 import { Badge, EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel, ResponsiveTable } from '../components/ui';
 import MtrTable from '../components/MtrTable';
-import { useToast } from '../components/Feedback';
+import { useConfirm, useToast } from '../components/Feedback';
 import { dlocal, fmtBeijing, getJSON, nestedQs, nodeBase, nodeName, postForm, runPool } from '../api';
 import { useApp } from '../boot';
 import { mono, palette } from '../theme';
@@ -105,8 +105,41 @@ function SpDialog({ open, onClose, title, children, actions, wide = false, bodyS
 
 export default function Alerts({ user, config: cfg, isAdmin }) {
   const toast = useToast();
-  const { navigate } = useApp();
+  const confirm = useConfirm();
+  const { navigate, updateConfig } = useApp();
   const timeout = Math.max(((cfg.Base && cfg.Base.Timeout) || 5) * 1000, 10000);
+  const [alertMasterOn, setAlertMasterOn] = useState(() => !(cfg.Base && cfg.Base.Alertenabled === -1));
+  const [switchBusy, setSwitchBusy] = useState(false);
+
+  useEffect(() => {
+    setAlertMasterOn(!(cfg.Base && cfg.Base.Alertenabled === -1));
+  }, [cfg]);
+
+  const enabledChCount = (cfg.Channels || []).filter((c) => c && c.Enabled).length;
+  const mailReady = !!(cfg.Alert && cfg.Alert.EmailHost && cfg.Alert.SendEmailAccount && cfg.Alert.RevcEmailList);
+
+  const toggleAlertSwitch = async (nextOn) => {
+    if (!nextOn) {
+      const ok = await confirm('暂停全局告警通知', '关闭总开关后，所有通道（企微/钉钉/飞书/Webhook/邮件）都将暂停推送，但故障检测与历史记录仍继续保存。确定暂停吗？');
+      if (!ok) return;
+    }
+    setSwitchBusy(true);
+    postForm('/api/alert/switch.json', { enabled: nextOn ? '1' : '0' })
+      .then((res) => {
+        if (res && res.status === 'true') {
+          const on = !!res.enabled;
+          setAlertMasterOn(on);
+          if (updateConfig) {
+            updateConfig({ ...cfg, Base: { ...(cfg.Base || {}), Alertenabled: on ? 1 : -1 } });
+          }
+          toast(res.info || (on ? '告警总开关已开启' : '告警总开关已关闭'), 'ok');
+        } else {
+          toast((res && res.info) || '切换失败', 'err');
+        }
+      })
+      .catch(() => toast('请求失败', 'err'))
+      .finally(() => setSwitchBusy(false));
+  };
   const [range, setRange] = useState('today');
   const [crStart, setCrStart] = useState('');
   const [crEnd, setCrEnd] = useState('');
@@ -385,6 +418,48 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
 
   return (
     <>
+      <Box sx={{
+        mb: 2, p: { xs: '12px 14px', md: '14px 18px' }, borderRadius: '12px',
+        border: `1px solid ${alertMasterOn ? '#bbf7d0' : '#fecaca'}`,
+        bgcolor: alertMasterOn ? '#f0fdf4' : '#fef2f2',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap',
+      }}>
+        <Box sx={{ minWidth: 0, flex: '1 1 240px' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+            <Typography sx={{ fontSize: 14.5, fontWeight: 700, color: palette.text }}>告警总开关</Typography>
+            <Badge tone={alertMasterOn ? 'green' : 'red'} dot>
+              {alertMasterOn ? '通知已开启' : '全局通知已暂停'}
+            </Badge>
+            <Typography component="span" sx={{ fontSize: 12, color: palette.text2 }}>
+              已启用通道 {enabledChCount} 个{mailReady ? ' · 邮件已配置' : ''}
+            </Typography>
+          </Box>
+          <Typography sx={{ fontSize: 12.5, color: palette.text2, mt: 0.4 }}>
+            {alertMasterOn
+              ? '故障触发与恢复将自动推送至所有已启用通道；变更或维护期间可一键暂停，无需逐个关闭通道。'
+              : '当前处于全局静音状态：故障检测与下方报警记录照常生成，但不会发送任何对外消息。'}
+          </Typography>
+        </Box>
+        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexShrink: 0 }}>
+          {isAdmin ? (
+            <FormControlLabel
+              sx={{ m: 0 }}
+              control={(
+                <Switch
+                  checked={alertMasterOn}
+                  disabled={switchBusy}
+                  color={alertMasterOn ? 'success' : 'error'}
+                  onChange={(_, v) => toggleAlertSwitch(v)}
+                />
+              )}
+              label={<Typography sx={{ fontSize: 13, fontWeight: 600, color: alertMasterOn ? '#047857' : '#b91c1c' }}>{switchBusy ? '同步中...' : (alertMasterOn ? '开启' : '已关闭')}</Typography>}
+            />
+          ) : (
+            <Typography sx={{ fontSize: 12, color: palette.text3 }}>仅管理员可切换</Typography>
+          )}
+        </Box>
+      </Box>
+
       {mutes.length > 0 && (
         <Panel flat sx={{ mb: 2 }} title={<>屏蔽中的目标 <Badge tone="yellow">{mutes.length} 个</Badge></>}
           sub="屏蔽期间仍记录告警，但不发送任何通知；全网屏蔽会自动同步至备机，到期自动恢复"

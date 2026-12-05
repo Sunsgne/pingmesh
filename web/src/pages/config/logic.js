@@ -77,6 +77,7 @@ export function fillForm(cfg) {
     jointoken: txtVal(cfg.Password || ''),
     apisign: base.Apisign === 1,
     remindmin: selVal(String(base.Remindmin !== undefined ? base.Remindmin : 60), REMIND_VALUES),
+    alertenabled: base.Alertenabled !== -1,
     alertsustain: base.Alertsustain !== -1,
     mentionwarn: base.Mentionwarn === 1,
   });
@@ -124,6 +125,7 @@ export function collectFromForms(cfg, f) {
   B.Pingsize = parseInt(f.pingsize, 10) || 56;
   B.Apisign = f.apisign ? 1 : 0;
   B.Remindmin = parseInt(f.remindmin, 10) || 0;
+  B.Alertenabled = f.alertenabled ? 1 : -1;
   B.Alertsustain = f.alertsustain ? 1 : -1;
   B.Mentionwarn = f.mentionwarn ? 1 : 0;
   if (B.Pinginterval * B.Pingcount > 60000) {
