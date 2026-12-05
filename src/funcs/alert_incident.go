@@ -18,7 +18,8 @@ import (
 // 发过告警的事件，等它包含的链路全部恢复后只发一条恢复；没发过告警的链路恢复时不发通知。
 type alertEvent struct {
 	ID         string            `json:"id"`
-	Kind       string            `json:"kind,omitempty"` // ""=链路故障, "probe"=探针离线
+	Kind       string            `json:"kind,omitempty"`     // ""=链路故障, "probe"=探针离线
+	Severity   string            `json:"severity,omitempty"` // "critical"(P1) | "warning"(P2)
 	Opened     time.Time         `json:"opened"`
 	Headline   string            `json:"headline"`
 	Judgment   string            `json:"judgment"`
@@ -559,6 +560,45 @@ func findMergeTarget(now time.Time, keys []string, newRoots []string) *alertEven
 	return match
 }
 
+// classifyEventSeverity 按影响面与劣化程度对事件分级:
+//   - "critical" (P1): 探针离线、节点/出入向批量故障、多条链路(>=2)、或单链路丢包>=5% / 延迟超阈值 1.8x
+//   - "warning"  (P2): 单链路轻度丢包(<5%)或轻度越阈抖动，发卡片但默认不 @all
+func classifyEventSeverity(kind string, memberCount int, suspects []MatrixSuspect, items []pendingNotify, cells []meshCell) string {
+	if kind == "probe" || memberCount >= 2 {
+		return "critical"
+	}
+	for _, s := range suspects {
+		if s.Kind == "node_both" || s.Kind == "node_out" || s.Kind == "node_in" {
+			return "critical"
+		}
+	}
+	cellMap := map[string]meshCell{}
+	for _, c := range cells {
+		cellMap[masterIncidentKey(c.FromIP, c.ToIP)] = c
+	}
+	for _, it := range items {
+		loss := it.log.Loss
+		delay := it.log.AvgDelay
+		if c, ok := cellMap[masterIncidentKey(it.log.Fromip, it.log.Targetip)]; ok {
+			if c.Loss > loss {
+				loss = c.Loss
+			}
+			if c.Delay > delay {
+				delay = c.Delay
+			}
+		}
+		if loss >= 5.0 {
+			return "critical"
+		}
+		if it.rule != nil {
+			if thdD, err := strconv.ParseFloat(it.rule["Thdavgdelay"], 64); err == nil && thdD > 0 && delay >= thdD*1.8 {
+				return "critical"
+			}
+		}
+	}
+	return "warning"
+}
+
 // settleEvents 先结算恢复，再开新事件（或归并到 45s 内的同点对事件），再处理探针离线，最后发提醒。
 // 每个事件只发一次告警、一次恢复。
 func settleEvents(d sweepDelta) {
@@ -623,6 +663,12 @@ func settleEvents(d sweepDelta) {
 				merged.Suspects = view.Suspects
 				merged.RootNodes = view.RootNodes
 			}
+			// 归并后若影响面扩大（如从单链轻抖升级为双向/节点级/重度丢包），提升严重等级
+			if merged.Severity != "critical" {
+				if sev := classifyEventSeverity(merged.Kind, len(merged.Members), merged.Suspects, d.newBad, d.cells); sev == "critical" {
+					merged.Severity = "critical"
+				}
+			}
 			saveEvent(merged, false)
 			seelog.Info("[func:settleEvents] merged ", len(d.newBad), " links into recent event ", merged.ID, ": ", merged.Headline)
 		} else {
@@ -640,17 +686,18 @@ func settleEvents(d sweepDelta) {
 			ev.Lines = prelim.Lines
 			ev.Suspects = prelim.Suspects
 			ev.RootNodes = prelim.RootNodes
+			ev.Severity = classifyEventSeverity(ev.Kind, len(ev.Members), ev.Suspects, d.newBad, d.cells)
 			openEvents[ev.ID] = ev
 			saveEvent(ev, false)
 			toSend = append(toSend, eventAlertMsg(ev, prelim, d.now))
-			seelog.Info("[func:settleEvents] event ", ev.ID, " opened: ", ev.Headline)
+			seelog.Info("[func:settleEvents] event ", ev.ID, " opened (", ev.Severity, "): ", ev.Headline)
 		}
 	}
 
 	// 探针节点失联事件（单独成单，避免节点进程挂掉但 ICMP 仍通时完全无告警）
 	if len(d.newProbeBad) > 0 {
 		ev := &alertEvent{
-			ID: newEventID(d.now), Kind: "probe", Opened: d.now, LastNotify: d.now,
+			ID: newEventID(d.now), Kind: "probe", Severity: "critical", Opened: d.now, LastNotify: d.now,
 			Members: map[string]string{}, Resolved: map[string]bool{},
 		}
 		var names, lines []string
@@ -713,6 +760,8 @@ func eventAlertMsg(ev *alertEvent, view digestView, now time.Time) alertMsg {
 	title := "🔴 故障点对"
 	if strings.HasPrefix(view.Headline, "节点 ") {
 		title = "🔴 故障节点"
+	} else if ev.Severity == "warning" {
+		title = "🟠 链轻度波动"
 	}
 	fields := [][2]string{
 		{"事件", "#" + ev.ID},
@@ -722,7 +771,9 @@ func eventAlertMsg(ev *alertEvent, view digestView, now time.Time) alertMsg {
 		{"链路数", strconv.Itoa(len(ev.Members))},
 		{"开始", now.Format("2006-01-02 15:04:05")},
 	}
-	return eventMsg("digest", title, view.Headline, fields, false)
+	m := eventMsg("digest", title, view.Headline, fields, false)
+	m.Severity = ev.Severity
+	return m
 }
 
 func probeDownEventMsg(ev *alertEvent, now time.Time) alertMsg {
@@ -733,7 +784,9 @@ func probeDownEventMsg(ev *alertEvent, now time.Time) alertMsg {
 		{"明细", strings.Join(ev.Lines, "\n")},
 		{"开始", now.Format("2006-01-02 15:04:05")},
 	}
-	return eventMsg("digest", "🔴 探针离线", ev.Headline, fields, false)
+	m := eventMsg("digest", "🔴 探针离线", ev.Headline, fields, false)
+	m.Severity = "critical"
+	return m
 }
 
 func eventRecoveryMsg(ev *alertEvent, now time.Time) alertMsg {
@@ -765,7 +818,9 @@ func eventReminderMsg(ev *alertEvent, now time.Time) alertMsg {
 		{"持续", fmtDur(now.Sub(ev.Opened))},
 		{"开始", ev.Opened.Format("2006-01-02 15:04:05")},
 	}
-	return eventMsg("digest_reminder", "⏰ 仍未恢复", ev.Headline, fields, false)
+	m := eventMsg("digest_reminder", "⏰ 仍未恢复", ev.Headline, fields, false)
+	m.Severity = ev.Severity
+	return m
 }
 
 func eventMsg(kind, title, link string, fields [][2]string, recovered bool) alertMsg {
@@ -791,6 +846,7 @@ type AlertEventMember struct {
 type AlertEventRecord struct {
 	ID        string             `json:"id"`
 	Kind      string             `json:"kind,omitempty"`
+	Severity  string             `json:"severity,omitempty"`
 	Opened    string             `json:"opened"`
 	Closed    string             `json:"closed"`
 	Headline  string             `json:"headline"`
@@ -834,8 +890,12 @@ func ListAlertEvents(start, end string) []AlertEventRecord {
 		if !ev.AckedUntil.IsZero() {
 			ackUntil = ev.AckedUntil.Format("2006-01-02 15:04:05")
 		}
+		sev := ev.Severity
+		if sev == "" {
+			sev = "critical"
+		}
 		rec := AlertEventRecord{
-			ID: ev.ID, Kind: ev.Kind, Opened: ev.Opened.Format("2006-01-02 15:04:05"), Closed: closed,
+			ID: ev.ID, Kind: ev.Kind, Severity: sev, Opened: ev.Opened.Format("2006-01-02 15:04:05"), Closed: closed,
 			Headline: ev.Headline, Judgment: ev.Judgment, Lines: ev.Lines, Suspects: ev.Suspects,
 			Links: len(ev.Members), Open: closed == "",
 			Acked: acked, AckUntil: ackUntil, AckBy: ev.AckBy, AckReason: ev.AckReason,

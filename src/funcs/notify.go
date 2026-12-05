@@ -34,6 +34,7 @@ var ChannelTypes = map[string]bool{
 // alertMsg 结构化告警内容, 各通道按自身格式渲染
 type alertMsg struct {
 	Kind      string // alert | recovery | reminder | mute_expired | test
+	Severity  string // critical | warning (空值向后兼容按 critical 对待)
 	Recovered bool
 	Title     string
 	Link      string      // A → B

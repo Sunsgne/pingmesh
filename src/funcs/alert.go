@@ -167,8 +167,15 @@ type WindowBreach struct {
 	DelayMax, LossMax, JitterMax    float64
 	DelayN, LossN, JitterN          int
 	BadN                            int
+	TailBadStreak                   int // 窗口尾部（最近）连续越界次数，用于过滤已自愈的瞬时毛刺
+	MaxBadStreak                    int // 窗口内最长连续越界次数
 	MeanDelay, MeanLoss, MeanJitter float64
 	Samples                         int
+}
+
+// alertSustainEnabled 判断是否开启尾部持续性防抖（默认开启；Base.Alertsustain == -1 关闭退回纯计数模式）。
+func alertSustainEnabled() bool {
+	return g.GetBaseInt("Alertsustain") >= 0
 }
 
 // evalRuleWindow 单次 SQLite 查询同时完成窗口健康判定与越界统计(替代原先 CheckAlertStatus + windowBreach 两遍扫描)。
@@ -186,7 +193,7 @@ func evalRuleWindow(target string, rule map[string]string) (ok bool, b WindowBre
 	thdL, _ := strconv.ParseFloat(rule["Thdloss"], 64)
 	thdJ, _ := strconv.ParseFloat(rule["Thdjitter"], 64)
 	hasJ := strings.TrimSpace(rule["Thdjitter"]) != "" && thdJ > 0
-	rows, err := g.Db.Query(`SELECT ifnull(avgdelay,0), ifnull(losspk,0), ifnull(jitter,0) FROM pinglog WHERE target = ? AND logtime >= ?`, target, since)
+	rows, err := g.Db.Query(`SELECT ifnull(avgdelay,0), ifnull(losspk,0), ifnull(jitter,0) FROM pinglog WHERE target = ? AND logtime >= ? ORDER BY logtime ASC`, target, since)
 	if err != nil {
 		// 数据库出错视为状态未知(返回 true)，避免引发全网误报风暴
 		seelog.Error("[func:evalRuleWindow] ", err)
@@ -194,6 +201,7 @@ func evalRuleWindow(target string, rule map[string]string) (ok bool, b WindowBre
 	}
 	defer rows.Close()
 	var sumD, sumL, sumJ float64
+	curStreak := 0
 	for rows.Next() {
 		var d, l, j float64
 		if rows.Scan(&d, &l, &j) != nil {
@@ -227,14 +235,26 @@ func evalRuleWindow(target string, rule map[string]string) (ok bool, b WindowBre
 		}
 		if hit {
 			b.BadN++
+			curStreak++
+			if curStreak > b.MaxBadStreak {
+				b.MaxBadStreak = curStreak
+			}
+		} else {
+			curStreak = 0
 		}
 	}
+	b.TailBadStreak = curStreak
 	if b.Samples > 0 {
 		b.MeanDelay = sumD / float64(b.Samples)
 		b.MeanLoss = sumL / float64(b.Samples)
 		b.MeanJitter = sumJ / float64(b.Samples)
 	}
 	if occ > 0 && b.BadN >= occ {
+		// 持续性抗噪：窗口内至少有 3 个采样点且最新采样已回归正常（TailBadStreak == 0），
+		// 说明只是先前瞬时抖动、此刻已自愈，抑制噪音触发。
+		if alertSustainEnabled() && b.Samples >= 3 && b.TailBadStreak == 0 {
+			return true, b
+		}
 		return false, b
 	}
 	return true, b

@@ -219,6 +219,26 @@ type sweepResult struct {
 	ok   bool
 }
 
+var (
+	latestSnapsMu sync.RWMutex
+	latestSnaps   = map[string]AlertHealthSnapshot{}
+	latestSnapsAt time.Time
+)
+
+// LatestHealthSnapshots 返回主节点最近一轮巡检采集到的全网健康快照与时间戳，供实时拓扑 BFF 零延迟复用。
+func LatestHealthSnapshots() (map[string]AlertHealthSnapshot, time.Time) {
+	latestSnapsMu.RLock()
+	defer latestSnapsMu.RUnlock()
+	if latestSnapsAt.IsZero() {
+		return nil, time.Time{}
+	}
+	out := make(map[string]AlertHealthSnapshot, len(latestSnaps))
+	for k, v := range latestSnaps {
+		out[k] = v
+	}
+	return out, latestSnapsAt
+}
+
 func MasterAlertSweep() {
 	if !g.IsActingMaster() {
 		return
@@ -258,6 +278,18 @@ func MasterAlertSweep() {
 		}(addr)
 	}
 	wg.Wait()
+
+	// 留存最新全网健康快照供 BFF 拓扑接口秒级复用
+	snapCopy := make(map[string]AlertHealthSnapshot, len(results))
+	for a, r := range results {
+		if r.ok {
+			snapCopy[a] = r.snap
+		}
+	}
+	latestSnapsMu.Lock()
+	latestSnaps = snapCopy
+	latestSnapsAt = time.Now()
+	latestSnapsMu.Unlock()
 
 	loadOpenEvents()
 	now := time.Now()

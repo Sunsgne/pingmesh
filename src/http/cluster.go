@@ -39,7 +39,19 @@ func configClusterRoutes() {
 			"acting":    g.IsActingMaster(),
 			"userrev":   g.UserRev(),
 			"alertrev":  funcs.AlertStateRev(),
+			"commit":    g.BuildCommit,
 		})
+	})
+
+	// Push-on-Write 立即同步通知: 收到主节点推送后立即异步执行一次 ClusterSync（内置单飞防抖）
+	http.HandleFunc("/api/cluster/sync-now.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) && !AuthAdmin(r) {
+			deny(w)
+			return
+		}
+		funcs.TriggerSyncNow()
+		RenderJson(w, map[string]interface{}{"status": "true"})
 	})
 
 	// 告警事件与全局屏蔽同步(节点间): 供备机热备，强制 HMAC 验签 + AES-256-GCM 加密
@@ -108,7 +120,8 @@ func configClusterRoutes() {
 				return
 			}
 			seelog.Info("[func:/api/cluster/conflicts.json] restored overwritten config ", id)
-			RenderJson(w, map[string]string{"status": "true", "info": "已重新发布本节点被覆盖的版本, 将在下一同步周期同步到全网"})
+			go funcs.BroadcastSyncNow()
+			RenderJson(w, map[string]string{"status": "true", "info": "已重新发布本节点被覆盖的版本, 正在实时同步到全网"})
 		case "dismiss":
 			g.DismissConflict(id)
 			RenderJson(w, map[string]string{"status": "true"})
@@ -160,8 +173,9 @@ func configClusterRoutes() {
 		}
 		seelog.Info("[func:/api/cluster/masters.json] master policy updated: master=",
 			g.Cfg.Mode["Master"], " standbys=", g.Cfg.Mode["Standbys"], " auto=", g.Cfg.Mode["MasterAuto"])
+		go funcs.BroadcastSyncNow()
 		preout["status"] = "true"
-		preout["info"] = "主节点策略已更新, 将在下一同步周期生效"
+		preout["info"] = "主节点策略已更新, 正在实时推送至全网节点"
 		RenderJson(w, preout)
 	})
 }

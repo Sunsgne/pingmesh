@@ -103,6 +103,7 @@ func configHealthRoutes() {
 		RenderJson(w, map[string]interface{}{
 			"status":  "ok",
 			"version": g.Cfg.Ver,
+			"commit":  g.BuildCommit,
 			"node":    g.Cfg.Name,
 			"addr":    g.Cfg.Addr,
 			"mode":    g.Cfg.Mode["Type"],
@@ -139,6 +140,7 @@ func StartHttp() {
 	configOAuthRoutes()
 	configApiRoutes()
 	configPingmeshRoutes()
+	configMeshBFFRoutes()
 	configJoinRoutes()
 	configOpsRoutes()
 	configToolsRoutes()
@@ -152,7 +154,7 @@ func StartHttp() {
 
 	srv := &http.Server{
 		Addr:    s,
-		Handler: securityHeaders(csrfGuard(http.DefaultServeMux)),
+		Handler: securityHeaders(csrfGuard(gzipMiddleware(http.DefaultServeMux))),
 		// 防慢速攻击: 限制请求头读取时间; 节点间探测/MTR 可能较慢, 故不设过紧的总写超时
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       60 * time.Second,

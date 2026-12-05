@@ -185,6 +185,36 @@ func collectAlertMatrixSnapshot() ([]meshCell, []string) {
 	return cells, unreach
 }
 
+// MatrixCellInput 供外部包(如 BFF 聚合接口)传入矩阵单元格执行根因定位。
+type MatrixCellInput struct {
+	FromIP   string
+	FromName string
+	ToIP     string
+	ToName   string
+	OK       bool
+	Delay    float64
+	Loss     float64
+	Detail   string
+}
+
+// DiagnoseCells 外部包入口：基于自定义矩阵单元格运行全矩阵交叉反证诊断。
+func DiagnoseCells(in []MatrixCellInput) MatrixDiagnosis {
+	cells := make([]meshCell, len(in))
+	for i, c := range in {
+		cells[i] = meshCell{
+			FromIP:   c.FromIP,
+			FromName: c.FromName,
+			ToIP:     c.ToIP,
+			ToName:   c.ToName,
+			OK:       c.OK,
+			Delay:    c.Delay,
+			Loss:     c.Loss,
+			Detail:   c.Detail,
+		}
+	}
+	return DiagnoseMatrix(cells, nil)
+}
+
 // DiagnoseMatrix 使用「全矩阵交叉反证 + 迭代集合覆盖（Iterative Weighted Peeling）」
 // 从全网探测矩阵中精准识别出真正的故障点（单点双向/出向/入向、多点并发、孤立双向/单向链路）。
 // focus 为 nil 时分析矩阵内全部异常格；非 nil 时仅解释 focus 集合里的异常格（但对照统计仍基于完整矩阵）。

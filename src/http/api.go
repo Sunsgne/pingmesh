@@ -1,8 +1,9 @@
 package http
 
 import (
-	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"github.com/cihub/seelog"
@@ -54,11 +55,16 @@ func configApiRoutes() {
 				return
 			}
 		}
-		var out bytes.Buffer
-		json.Indent(&out, onconf, "", "\t")
-		o := out.String()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintln(w, o)
+		sum := sha256.Sum256(onconf)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "no-cache")
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == etag || inm == "W/"+etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		w.Write(onconf)
 	})
 
 	//Ping数据API
@@ -797,8 +803,13 @@ func configApiRoutes() {
 			RenderJson(w, preout)
 			return
 		}
+		peers := funcs.ClusterPeerEndpoints()
+		if len(peers) > 0 {
+			go funcs.BroadcastSyncNow()
+		}
 		preout["status"] = "true"
 		preout["epoch"] = strconv.FormatInt(g.GetEpoch(), 10)
+		preout["pushTargets"] = strconv.Itoa(len(peers))
 		RenderJson(w, preout)
 	})
 

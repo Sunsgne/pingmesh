@@ -26,6 +26,7 @@ type clusterPeerInfo struct {
 	Acting    bool   `json:"acting"`
 	UserRev   int64  `json:"userrev"`  // 用户数据版本(账户密码随主同步的 LWW 依据)
 	AlertRev  int64  `json:"alertrev"` // 主节点告警事件与全局屏蔽状态版本
+	Commit    string `json:"commit"`   // 构建提交哈希(便于集群视图识别版本漂移)
 	// Legacy: 节点 HTTP 可达但不支持集群接口(旧版本二进制/未互信),
 	// 滚动升级期间视为"在线但不参与容灾", 避免误判离线触发接管。
 	Legacy bool `json:"-"`
@@ -360,6 +361,7 @@ type ClusterNode struct {
 	Epoch     int64  `json:"epoch"`
 	EpochTime string `json:"epochtime"`
 	Mode      string `json:"mode"`
+	Commit    string `json:"commit"`
 	Online    bool   `json:"online"`
 	Self      bool   `json:"self"`
 	Acting    bool   `json:"acting"`    // 该节点自报为代理主节点
@@ -421,7 +423,7 @@ func ClusterStatus() map[string]interface{} {
 	}
 	nodes = append(nodes, ClusterNode{
 		Endpoint: selfEp, Addr: cfgAddr, Name: nodeDisplayName(selfTable, cfgName),
-		Epoch: local.Epoch, EpochTime: local.Time, Mode: cfgModeType,
+		Epoch: local.Epoch, EpochTime: local.Time, Mode: cfgModeType, Commit: g.BuildCommit,
 		Online: true, Self: true, Acting: g.IsActingMaster(),
 		Candidate: selfPrio >= 0, Priority: selfPrio,
 	})
@@ -448,6 +450,7 @@ func ClusterStatus() map[string]interface{} {
 			n.Epoch = info.Epoch
 			n.EpochTime = info.EpochTime
 			n.Mode = info.Mode
+			n.Commit = info.Commit
 			n.Acting = info.Acting
 			reported = info.Name
 		}
@@ -498,6 +501,102 @@ func ClusterStatus() map[string]interface{} {
 		"converged":  converged,
 		"nodes":      nodes,
 	}
+}
+
+var (
+	syncNowMu      sync.Mutex
+	syncNowRunning bool
+	syncNowPending bool
+)
+
+// TriggerSyncNow 供 Push-on-Write 收到通知后立即异步触发一次 ClusterSync，
+// 内置单飞合流（运行期间再收到多次触发仅补跑一次），防止同步风暴。
+func TriggerSyncNow() {
+	syncNowMu.Lock()
+	if syncNowRunning {
+		syncNowPending = true
+		syncNowMu.Unlock()
+		return
+	}
+	syncNowRunning = true
+	syncNowMu.Unlock()
+	go func() {
+		for {
+			ClusterSync()
+			syncNowMu.Lock()
+			if !syncNowPending {
+				syncNowRunning = false
+				syncNowMu.Unlock()
+				return
+			}
+			syncNowPending = false
+			syncNowMu.Unlock()
+		}
+	}()
+}
+
+// ClusterPeerEndpoints 返回当前配置中除本机外的全部候选 + Mesh 节点地址。
+func ClusterPeerEndpoints() []string {
+	candidates := g.MasterList()
+	netMap := g.SnapshotNetwork()
+	g.CfgLock.RLock()
+	cfgPort := g.Cfg.Port
+	g.CfgLock.RUnlock()
+	seen := map[string]bool{}
+	var targets []string
+	add := func(ep string) {
+		if ep == "" || g.IsSelfEndpoint(ep) || seen[ep] {
+			return
+		}
+		seen[ep] = true
+		targets = append(targets, ep)
+	}
+	for _, ep := range candidates {
+		add(ep)
+	}
+	for addr, m := range netMap {
+		if m.Pingmesh && addr != "" {
+			add(addr + ":" + itoa(cfgPort))
+		}
+	}
+	return targets
+}
+
+// BroadcastSyncNow 配置或策略在主节点变更后立即向所有其他节点推送同步信号，
+// 将配置全网收敛耗时从 60s 周期拉取降至 1~2s；周期拉取继续作为兜底。
+func BroadcastSyncNow() (okCount int, total int) {
+	targets := ClusterPeerEndpoints()
+	total = len(targets)
+	if total == 0 {
+		return 0, 0
+	}
+	client := g.NewHTTPClient(3 * time.Second)
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, ep := range targets {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(endpoint string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			u := g.SignURL("http://"+endpoint+"/api/cluster/sync-now.json", g.GetPassword())
+			resp, err := client.Post(u, "application/x-www-form-urlencoded", nil)
+			if err != nil {
+				return
+			}
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				mu.Lock()
+				okCount++
+				mu.Unlock()
+			}
+		}(ep)
+	}
+	wg.Wait()
+	seelog.Infof("[func:BroadcastSyncNow] notified %d/%d peers to sync immediately", okCount, total)
+	return okCount, total
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }
