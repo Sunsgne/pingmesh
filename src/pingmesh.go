@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/zenlenet/pingmesh/src/funcs"
 	"github.com/zenlenet/pingmesh/src/g"
 	"github.com/zenlenet/pingmesh/src/http"
+	"github.com/zenlenet/pingmesh/src/tsdb"
 )
 
 // 版本信息(BuildTime / GitCommit 由 -ldflags 注入, 见 deploy/install.sh 与 Dockerfile)
@@ -47,6 +49,9 @@ func main() {
 	g.BuildTime = BuildTime
 	g.ParseConfig(Version)
 	g.InitTimezone()
+	if _, err := tsdb.InitDefault(filepath.Join(g.Root, "db", "tsdb")); err != nil {
+		log.Println("[warn] init tsdb failed, continuing with sqlite only:", err)
+	}
 	// 首次安装的主节点: 用 -name/-addr 初始化节点身份(仅首次, 不覆盖后续在页面改名)
 	if g.FreshInstall && *join == "" {
 		if *name != "" {
@@ -110,6 +115,11 @@ func (s *scheduler) start() {
 			safeGo("clusterSync", funcs.ClusterSync)
 		}
 	}, "mapping")
+	c.AddFunc("0 */5 * * * *", func() {
+		if st := tsdb.Default(); st != nil {
+			safeGo("tsdbFlush", func() { _ = st.Flush() })
+		}
+	}, "tsdbFlush")
 	c.AddFunc("0 0 * * * *", func() {
 		safeGo("clearArchive", funcs.ClearArchive)
 	}, "mtc")

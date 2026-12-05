@@ -1,11 +1,13 @@
 package funcs
 
 import (
+	"os"
 	"strconv"
 	"time"
 
 	"github.com/cihub/seelog"
 	"github.com/zenlenet/pingmesh/src/g"
+	"github.com/zenlenet/pingmesh/src/tsdb"
 )
 
 // ClearArchive 清理超过保留天数的历史数据。
@@ -87,6 +89,21 @@ func ClearArchive() {
 		g.DLock.Lock()
 		g.Db.Exec("PRAGMA incremental_vacuum")
 		g.DLock.Unlock()
+	}
+	// 嵌入式时序库按天目录 O(1) 过期清理(保留天数默认不低于 30 天, 兼顾长周期查询与低磁盘占用)
+	if st := tsdb.Default(); st != nil {
+		tsdbKeep := days
+		if tsdbKeep < 30 {
+			tsdbKeep = 30
+		}
+		if env := os.Getenv("PINGMESH_TSDB_RETENTION_DAYS"); env != "" {
+			if v, err := strconv.Atoi(env); err == nil && v > 0 {
+				tsdbKeep = v
+			}
+		}
+		if removed, err := st.Prune(tsdbKeep); err == nil && removed > 0 {
+			seelog.Info("[func:ClearArchive] tsdb pruned ", removed, " expired day partitions (keep ", tsdbKeep, " days)")
+		}
 	}
 	seelog.Info("[func:ClearArchive] finished, deleted ", strconv.FormatInt(total, 10), " rows")
 }
