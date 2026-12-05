@@ -22,21 +22,13 @@ const METRICS = [
   { v: METRIC_ABS, label: '绝对时延热力图 (ms)', title: '按链路真实延迟 / 丢包着色，看量级有多大' },
   { v: METRIC_DRIFT, label: '基线漂移雷达 (Δms)', title: '按相对各自基线的漂移着色，偏离自身常态即点亮，一眼定位劣化' },
 ];
-const LEGEND_ABS = [
-  ['#e8f8f0', '≤40ms'],
-  ['#d1fae5', '40–100ms'],
-  ['#fef3c7', '100–200ms / 丢包≥5%'],
-  ['#fed7aa', '200–300ms / 丢包≥20%'],
-  ['#fecaca', '≥300ms / 丢包≥50%'],
-  ['#eef2f7', '无数据'],
-];
-const LEGEND_DRIFT = [
-  ['#e0f2fe', '快于基线'],
-  ['#e8f8f0', '基本持平'],
+// 配色统一按“相对基线波动”判定：默认绿色，仅在相对基线升高或丢包时变色
+const LEGEND = [
+  ['#e8f8f0', '正常(持平基线)'],
   ['#fef3c7', '升高≥10% / 丢包≥5%'],
   ['#fed7aa', '升高≥20% / 丢包≥20%'],
   ['#fecaca', '升高≥30% / 丢包≥50%'],
-  ['#eef2f7', '无基线'],
+  ['#f4f6fa', '无数据'],
 ];
 const SELF_LEGEND = { background: 'repeating-linear-gradient(-45deg,#f8fafc,#f8fafc 2px,#e2e8f0 2px,#e2e8f0 4px)', border: `1px solid ${palette.border}` };
 
@@ -613,7 +605,7 @@ export default function Pingmesh({ config }) {
         return <td key={t}><div className={'mesh-cell na' + (activeSuspect && !onAxis ? ' dim' : '')} title={err ? '节点不可达' : '无数据'}>{err ? '!' : ''}</div></td>;
       }
       const anom = delayLevel(c.avgdelay, c.loss, c.baseline) >= 3;
-      const heat = cellHeat(c, metric);
+      const heat = cellHeat(c);
       stTotal++; stDelays.push(c.avgdelay || 0);
       if (anom) stBad++; else stOk++;
       return (
@@ -781,7 +773,7 @@ export default function Pingmesh({ config }) {
           display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', fontSize: 12, color: palette.text2,
           pt: '4px', borderTop: '1px solid #f1f5f9', mt: '14px', [MOBILE]: { gap: '10px' },
         }}>
-          {(metric === METRIC_DRIFT ? LEGEND_DRIFT : LEGEND_ABS).map(([c, t]) => <Legend key={t} sq={{ background: c }}>{t}</Legend>)}
+          {LEGEND.map(([c, t]) => <Legend key={t} sq={{ background: c }}>{t}</Legend>)}
           <Legend sq={{ outline: '2px solid #ef4444', outlineOffset: '-2px', background: '#fff' }}>异常(红框)</Legend>
           <Legend sq={SELF_LEGEND}>自身</Legend>
         </Box>

@@ -1,4 +1,4 @@
-import { delayRisePct, fmtMs } from './api';
+import { delayLevel, fmtMs } from './api';
 
 // 矩阵两种可切换的观察口径：
 //   abs   —— 绝对时延热力图(ms)：按链路真实延迟/丢包着色，看“量级有多大”
@@ -15,46 +15,13 @@ const HEAT = [
   { bg: '#fed7aa', fg: '#9a3412' },
   { bg: '#fecaca', fg: '#991b1b' },
 ];
-const HEAT_IMPROVED = { bg: '#e0f2fe', fg: '#075985' }; // 快于基线
-const HEAT_NEUTRAL = { bg: '#eef2f7', fg: '#64748b' }; // 暂无基线
 
-function absLevel(cell) {
-  const d = Number(cell.avgdelay) || 0;
-  const loss = Number(cell.loss) || 0;
-  if (loss >= 50 || d >= 300) return 4;
-  if (loss >= 20 || d >= 200) return 3;
-  if (loss >= 5 || d >= 100) return 2;
-  if (d >= 40) return 1;
-  return 0;
-}
-
-function driftLevel(cell) {
-  const rise = delayRisePct(cell.avgdelay, cell.baseline);
-  const loss = Number(cell.loss) || 0;
-  let k = 0;
-  if (rise != null) {
-    if (rise >= 30) k = 4;
-    else if (rise >= 20) k = 3;
-    else if (rise >= 10) k = 2;
-    else if (rise >= 5) k = 1;
-  }
-  if (loss >= 50) k = Math.max(k, 4);
-  else if (loss >= 20) k = Math.max(k, 3);
-  else if (loss >= 5) k = Math.max(k, 2);
-  return { k, rise, loss };
-}
-
-// 返回某格在指定口径下的配色
-export function cellHeat(cell, metric) {
-  if (metric === METRIC_DRIFT) {
-    const { k, rise, loss } = driftLevel(cell);
-    if (k === 0) {
-      if (rise != null && rise <= -5) return HEAT_IMPROVED;
-      if (rise == null && loss < 5) return HEAT_NEUTRAL;
-    }
-    return HEAT[k];
-  }
-  return HEAT[absLevel(cell)];
+// 配色统一遵循“相对各自基线的波动”规则（与旧版 delayLevel 完全一致）:
+// 默认(持平/低于基线)恒为绿色, 只有相对基线升高≥10%/20%/30% 或丢包≥5%/20%/50% 才依次变黄/橙/红。
+// 两种口径(绝对 ms / 基线漂移 Δms)仅切换“格内显示的数字”, 颜色判定始终一致, 避免长途高延迟链路天生发红的误导。
+export function cellHeat(cell) {
+  const lvl = delayLevel(cell.avgdelay, cell.loss, cell.baseline);
+  return HEAT[lvl] || HEAT[0];
 }
 
 // 紧凑延迟数字：>=10 取整，<10 保留 1 位
