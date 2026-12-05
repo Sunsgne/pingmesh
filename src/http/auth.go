@@ -86,8 +86,102 @@ func loginRecordSuccess(ip string) {
 
 func newToken() string {
 	b := make([]byte, 32)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		panic("crypto/rand failed: " + err.Error())
+	}
 	return hex.EncodeToString(b)
+}
+
+// loadPersistedSessions 启动时从 SQLite 加载未过期的登录会话，重启/升级不踢用户下线
+func loadPersistedSessions() {
+	if g.Db == nil {
+		return
+	}
+	now := time.Now()
+	nowStr := now.Format("2006-01-02 15:04:05")
+	rows, err := g.Db.Query(`SELECT token, username, role, expire FROM sessions WHERE expire > ?`, nowStr)
+	if err != nil {
+		seelog.Error("[func:loadPersistedSessions] ", err)
+		return
+	}
+	defer rows.Close()
+	loaded := 0
+	sessionsLock.Lock()
+	for rows.Next() {
+		var tok, user, role, expStr string
+		if rows.Scan(&tok, &user, &role, &expStr) != nil {
+			continue
+		}
+		exp, err := time.ParseInLocation("2006-01-02 15:04:05", expStr, time.Local)
+		if err != nil || !exp.After(now) {
+			continue
+		}
+		sessions[tok] = &Session{Username: user, Role: role, Expire: exp}
+		loaded++
+	}
+	sessionsLock.Unlock()
+	if loaded > 0 {
+		seelog.Info("[func:loadPersistedSessions] restored ", loaded, " active sessions")
+	}
+}
+
+func persistSession(token string, s *Session) {
+	if g.Db == nil || s == nil {
+		return
+	}
+	g.DLock.Lock()
+	_, err := g.Db.Exec(`INSERT OR REPLACE INTO sessions(token, username, role, expire) VALUES(?,?,?,?)`,
+		token, s.Username, s.Role, s.Expire.Format("2006-01-02 15:04:05"))
+	g.DLock.Unlock()
+	if err != nil {
+		seelog.Error("[func:persistSession] ", err)
+	}
+}
+
+func deletePersistedSession(token string) {
+	if g.Db == nil || token == "" {
+		return
+	}
+	g.DLock.Lock()
+	g.Db.Exec(`DELETE FROM sessions WHERE token = ?`, token)
+	g.DLock.Unlock()
+}
+
+func clearAllPersistedSessions() {
+	if g.Db == nil {
+		return
+	}
+	g.DLock.Lock()
+	g.Db.Exec(`DELETE FROM sessions`)
+	g.DLock.Unlock()
+}
+
+// pruneAuthCaches 定期清理过期的登录会话与暴力破解计数，防止长运行进程内存缓增
+func pruneAuthCaches() {
+	now := time.Now()
+	sessionsLock.Lock()
+	for tok, s := range sessions {
+		if now.After(s.Expire) {
+			delete(sessions, tok)
+		}
+	}
+	sessionsLock.Unlock()
+
+	loginFailsMu.Lock()
+	for ip, gate := range loginFails {
+		lockedExpired := gate.lockedAt.IsZero() || now.Sub(gate.lockedAt) >= loginLockout
+		windowExpired := now.Sub(gate.first) > loginWindow
+		if lockedExpired && windowExpired {
+			delete(loginFails, ip)
+		}
+	}
+	loginFailsMu.Unlock()
+
+	if g.Db != nil {
+		g.DLock.Lock()
+		g.Db.Exec(`DELETE FROM sessions WHERE expire <= ?`, now.Format("2006-01-02 15:04:05"))
+		g.DLock.Unlock()
+	}
 }
 
 // GetSession 从请求中解析有效会话, 并与数据库角色保持同步(降权立即生效)
@@ -146,12 +240,16 @@ func AuthAgent(r *http.Request) bool {
 	return ok
 }
 
-// AgentSigned 请求是否带有效节点签名(用于决定是否加密响应)
+// AgentSigned 请求是否带【有效】节点签名(用于决定是否加密响应 / 下发完整配置)。
+// 必须真正验证 HMAC(而非仅凭 enc=1 标记), 否则任意已登录的非管理员用户只要附带 enc=1,
+// 即可跳过敏感字段脱敏并套取用集群令牌加密的完整配置(含 OAuth/邮件/Webhook 密钥)。
+// 这里用不消费 nonce 的校验, 避免与 AuthAgent 已做的 VerifySign 二次消费同一 nonce。
 func AgentSigned(r *http.Request) bool {
 	r.ParseForm()
-	// 注意: VerifySign 消耗 nonce, 仅在 AuthAgent 已通过后用于判别时,
-	// 这里直接复用其结果会二次消耗; 因此单独校验一次专用参数。
-	return r.FormValue("sign") != "" && r.FormValue("enc") == "1"
+	if r.FormValue("enc") != "1" {
+		return false
+	}
+	return g.VerifySignNoConsume(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign"))
 }
 
 func lastColon(s string) int {
@@ -246,6 +344,7 @@ func configAuthRoutes() {
 			sessionsLock.Lock()
 			delete(sessions, c.Value)
 			sessionsLock.Unlock()
+			deletePersistedSession(c.Value)
 		}
 		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
 		renderOk(w, nil)
@@ -375,11 +474,16 @@ func configAuthRoutes() {
 
 // kickUser 使某用户的其他会话失效(keep 为保留的会话)
 func kickUser(username string, keep *Session) {
+	var removed []string
 	sessionsLock.Lock()
-	defer sessionsLock.Unlock()
 	for token, s := range sessions {
 		if s.Username == username && s != keep {
 			delete(sessions, token)
+			removed = append(removed, token)
 		}
+	}
+	sessionsLock.Unlock()
+	for _, tok := range removed {
+		deletePersistedSession(tok)
 	}
 }

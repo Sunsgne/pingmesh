@@ -12,7 +12,7 @@ import (
 // 分批删除并在批间让出写锁: 一次性 DELETE 数百万行会长时间占住写锁、阻塞探测入库,
 // 并把 WAL 撑到数 GB(曾导致节点磁盘写满)。截止日按北京时间计算, 与 logtime 一致。
 func ClearArchive() {
-	days := g.Cfg.Base["Archive"]
+	days := g.GetBaseInt("Archive")
 	if days <= 0 {
 		return
 	}
@@ -75,6 +75,12 @@ func ClearArchive() {
 			time.Sleep(50 * time.Millisecond)
 		}
 	}
+	// 归档已关闭且超过保留天数的报警事件(绝不清未恢复的活跃事件)，并顺手清理过期的屏蔽与会话
+	exec("DELETE FROM alert_event WHERE closed != '' AND closed < ?", cut)
+	nowStr := time.Now().Format("2006-01-02 15:04:05")
+	exec("DELETE FROM alertmute WHERE muteduntil <= ?", nowStr)
+	exec("DELETE FROM global_mute WHERE muteduntil <= ?", nowStr)
+	exec("DELETE FROM sessions WHERE expire <= ?", nowStr)
 	// 回收空间: WAL 截断回 0; 开启了 incremental auto_vacuum 的库把空闲页归还磁盘
 	g.Db.Exec("PRAGMA wal_checkpoint(TRUNCATE)")
 	if total > 0 {

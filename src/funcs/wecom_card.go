@@ -1,6 +1,10 @@
 package funcs
 
-import "strings"
+import (
+	"strings"
+
+	"github.com/zenlenet/pingmesh/src/g"
+)
 
 // wecomText 把告警排成企业微信 markdown。不用引用条，避免手机上挤成灰边。
 // 只有级别和标题上色：故障橙色，恢复绿色，测试灰色。正文保持黑色。
@@ -51,12 +55,15 @@ func wecomText(m alertMsg) string {
 	return strings.TrimRight(b.String(), "\n")
 }
 
-// wecomMentionAll 重要告警才 @所有人。恢复和通道测试不叫全群。
-func wecomMentionAll(kind string) bool {
-	switch kind {
+// wecomMentionAll 严重告警(P1)才 @所有人；P2 轻度警告默认发卡片不扰民（可在配置开启 Base.Mentionwarn=1），恢复和测试永不 @all。
+func wecomMentionAll(m alertMsg) bool {
+	switch m.Kind {
 	case "recovery", "digest_recovery", "test":
 		return false
 	default:
+		if m.Severity == "warning" {
+			return g.GetBaseInt("Mentionwarn") > 0
+		}
 		return true
 	}
 }
@@ -70,7 +77,7 @@ func wecomMessages(m alertMsg) []map[string]interface{} {
 			"markdown": map[string]string{"content": wecomText(m)},
 		},
 	}
-	if !wecomMentionAll(m.Kind) {
+	if !wecomMentionAll(m) {
 		return msgs
 	}
 	msgs = append(msgs, map[string]interface{}{
@@ -111,10 +118,16 @@ func wecomLevel(m alertMsg, f map[string]string) string {
 	case "recovery", "digest_recovery":
 		return "恢复 (OK)"
 	case "digest":
-		if strings.HasPrefix(m.Link, "节点 ") {
-			return "重要 (MAJOR) · 节点"
+		if strings.HasPrefix(m.Link, "探针离线") {
+			return "严重 (CRITICAL) · 探针离线"
 		}
-		return "重要 (MAJOR) · 点对"
+		if m.Severity == "warning" {
+			return "警告 (WARN) · 单链轻度波动"
+		}
+		if strings.HasPrefix(m.Link, "节点 ") {
+			return "严重 (CRITICAL) · 矩阵定位节点"
+		}
+		return "严重 (CRITICAL) · 矩阵定位点对"
 	case "digest_reminder":
 		return "重要 (MAJOR) · 仍未恢复"
 	case "digest_mute":

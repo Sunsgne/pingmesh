@@ -144,6 +144,15 @@ export default function AlertTab({ cfg, form, setF, toast, confirm, onChanged })
           hint={<>故障持续未恢复时定期再提醒；<b>确认后暂停提醒 24 小时</b>，到期仍未恢复则继续提醒（恢复后自动重置）。屏蔽到期仍异常会自动补一条通知</>}>
           <NSelect value={form.remindmin} onChange={(v) => setF('remindmin', v)} options={REMIND} />
         </Field>
+        <Box sx={{ mt: 2, p: 1.5, borderRadius: 2, bgcolor: '#f8fafc', border: `1px solid ${palette.border}` }}>
+          <Typography sx={{ fontSize: 13.5, fontWeight: 700, mb: 1 }}>探测敏感度与告警抗噪策略</Typography>
+          <Field label="尾部持续性防抖（推荐开启）" hint="窗口内最近一次采样已回归正常时自动抑制噪音告警，大幅削减瞬时 1~2 丢包误报">
+            <SwBlock mt={0} checked={form.alertsustain} onChange={(v) => setF('alertsustain', v)} label="开启持续性防抖" />
+          </Field>
+          <Field sx={{ mb: 0 }} label="P2 轻度警告是否 @所有人" hint="关闭时：单链路轻度丢包 (<5%) 照常发卡片但不 @all；P1 严重故障、节点级故障与探针离线始终 @all">
+            <SwBlock mt={0} checked={form.mentionwarn} onChange={(v) => setF('mentionwarn', v)} label="P2 警告也 @all" />
+          </Field>
+        </Box>
       </Box>
       <Box sx={{ minWidth: 0 }}>
         <Box sx={{ ...flexRow, mb: 2 }}>

@@ -41,7 +41,13 @@ func signOf(token, path, ts, nonce string) string {
 
 func newNonce() string {
 	b := make([]byte, 12)
-	rand.Read(b)
+	if _, err := rand.Read(b); err != nil {
+		// 极少见: 系统 RNG 失败时退化为纳秒时间填充, 保证 nonce 仍唯一且不可简单预测
+		ns := time.Now().UnixNano()
+		for i := 0; i < len(b); i++ {
+			b[i] = byte(ns >> (uint(i%8) * 8))
+		}
+	}
 	return hex.EncodeToString(b)
 }
 
@@ -72,8 +78,9 @@ func SignFormFields(path, token string) map[string]string {
 	}
 }
 
-// VerifySign 校验请求签名(query 或 form 中的 ts/nonce/sign)
-func VerifySign(path, ts, nonce, sign string) bool {
+// VerifySignNoConsume 仅校验时间窗口与 HMAC 真伪, 不消费 nonce(不含防重放)。
+// 用于“响应是否加密”这类无副作用的真伪判别, 避免与 AuthAgent 的 VerifySign 二次消费同一 nonce。
+func VerifySignNoConsume(path, ts, nonce, sign string) bool {
 	if ts == "" || nonce == "" || sign == "" {
 		return false
 	}
@@ -85,18 +92,24 @@ func VerifySign(path, ts, nonce, sign string) bool {
 	if tsv < now-signWindow || tsv > now+signWindow {
 		return false
 	}
-	expect := signOf(Cfg.Password, path, ts, nonce)
-	if !hmac.Equal([]byte(expect), []byte(strings.ToLower(sign))) {
+	expect := signOf(GetPassword(), path, ts, nonce)
+	return hmac.Equal([]byte(expect), []byte(strings.ToLower(sign)))
+}
+
+// VerifySign 校验请求签名(query 或 form 中的 ts/nonce/sign), 含 nonce 防重放(单次消费)。
+func VerifySign(path, ts, nonce, sign string) bool {
+	if !VerifySignNoConsume(path, ts, nonce, sign) {
 		return false
 	}
+	now := time.Now().Unix()
 	// nonce 防重放
 	nonceMu.Lock()
 	defer nonceMu.Unlock()
 	if exp, ok := nonceSeen[nonce]; ok && exp > now {
 		return false
 	}
-	// 顺手清理过期 nonce
-	if len(nonceSeen) > 10000 {
+	// 定期清理过期 nonce(低阈值清理, 避免内存持续缓增)
+	if len(nonceSeen) > 2000 {
 		for k, exp := range nonceSeen {
 			if exp <= now {
 				delete(nonceSeen, k)
@@ -107,9 +120,21 @@ func VerifySign(path, ts, nonce, sign string) bool {
 	return true
 }
 
+// PruneExpiredNonces 后台定时清理已过期的防重放 nonce
+func PruneExpiredNonces() {
+	now := time.Now().Unix()
+	nonceMu.Lock()
+	for k, exp := range nonceSeen {
+		if exp <= now {
+			delete(nonceSeen, k)
+		}
+	}
+	nonceMu.Unlock()
+}
+
 // SignRequired 是否强制节点间验签
 func SignRequired() bool {
-	return Cfg.Base != nil && Cfg.Base["Apisign"] == 1
+	return GetBaseInt("Apisign") == 1
 }
 
 /* ---------- 配置同步加密 ---------- */

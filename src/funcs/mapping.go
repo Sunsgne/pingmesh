@@ -21,18 +21,36 @@ var (
 
 func Mapping() {
 	// 全国延迟功能可在配置中关闭
-	if g.Cfg.Base["Chinamap"] == 0 {
+	if g.GetBaseInt("Chinamap") == 0 {
 		return
 	}
+	g.CfgLock.RLock()
+	cm := make(map[string]map[string][]string, len(g.Cfg.Chinamap))
+	for tel, provs := range g.Cfg.Chinamap {
+		pm := make(map[string][]string, len(provs))
+		for prov, ips := range provs {
+			cp := make([]string, len(ips))
+			copy(cp, ips)
+			pm[prov] = cp
+		}
+		cm[tel] = pm
+	}
+	g.CfgLock.RUnlock()
+
 	var wg sync.WaitGroup
+	MapLock.Lock()
 	MapStatus = map[string][]g.MapVal{}
-	seelog.Debug("[func:Mapping]", g.Cfg.Chinamap)
-	for tel, provDetail := range g.Cfg.Chinamap {
-		for prov, _ := range provDetail {
-			seelog.Debug("[func:Mapping]", g.Cfg.Chinamap[tel][prov])
-			if len(g.Cfg.Chinamap[tel][prov]) > 0 {
+	MapLock.Unlock()
+	sem := make(chan struct{}, 24)
+	for tel, provDetail := range cm {
+		for prov, ips := range provDetail {
+			if len(ips) > 0 {
 				wg.Add(1)
-				go MappingTask(tel, prov, g.Cfg.Chinamap[tel][prov], &wg)
+				sem <- struct{}{}
+				go func(t, p string, list []string) {
+					defer func() { <-sem }()
+					MappingTask(t, p, list, &wg)
+				}(tel, prov, ips)
 			}
 		}
 	}
@@ -108,7 +126,10 @@ func MappingTask(tel string, prov string, ips []string, wg *sync.WaitGroup) {
 	}
 	gMapVal := g.MapVal{}
 	gMapVal.Name = tel
-	value, _ := strconv.ParseFloat(fmt.Sprintf("%.2f", fStatDetail.AvgDelay/float64(effCnt)), 64)
+	value := 0.0
+	if effCnt > 0 { // 防止 0 样本时出现 0/0 = NaN 写进 JSON
+		value, _ = strconv.ParseFloat(fmt.Sprintf("%.2f", fStatDetail.AvgDelay/float64(effCnt)), 64)
+	}
 	gMapVal.Value = value
 	MapLock.Lock()
 	MapStatus[prov] = append(MapStatus[prov], gMapVal)
@@ -119,10 +140,12 @@ func MappingTask(tel string, prov string, ips []string, wg *sync.WaitGroup) {
 
 func MapPingStorage() {
 	seelog.Debug("Start MapPingStorage...")
-	seelog.Debug(MapStatus)
+	MapLock.Lock()
 	jdata, err := json.Marshal(MapStatus)
+	MapLock.Unlock()
 	if err != nil {
 		seelog.Error("[func:StartPing] Json Error ", err)
+		return
 	}
 	g.DLock.Lock()
 	_, err = g.Db.Exec("REPLACE INTO mappinglog (logtime, mapjson) values(?,?)", time.Now().Format("2006-01-02 15:04"), string(jdata))

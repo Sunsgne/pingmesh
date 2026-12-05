@@ -8,9 +8,14 @@ export class HttpError extends Error {
   }
 }
 
-async function request(url, init = {}, timeout = 0) {
+async function request(url, init = {}, timeout = 0, externalSignal = null) {
   const ctrl = new AbortController();
   const timer = timeout > 0 ? setTimeout(() => ctrl.abort(), timeout) : null;
+  const onExtAbort = () => ctrl.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) ctrl.abort();
+    else externalSignal.addEventListener('abort', onExtAbort, { once: true });
+  }
   try {
     const r = await fetch(url, { credentials: 'same-origin', ...init, signal: ctrl.signal });
     const text = await r.text();
@@ -18,16 +23,79 @@ async function request(url, init = {}, timeout = 0) {
     return text;
   } finally {
     if (timer) clearTimeout(timer);
+    if (externalSignal) externalSignal.removeEventListener('abort', onExtAbort);
   }
 }
 
-export async function getJSON(url, { timeout = 0 } = {}) {
-  const text = await request(url, {}, timeout);
-  return JSON.parse(text);
+// 安全解析: 代理/网关有时回传 HTML 错误页, 直接 JSON.parse 会抛出难以理解的 SyntaxError 且
+// 变成未处理的 Promise 拒绝; 这里统一转成带响应片段的 HttpError, 调用方 errorText 可读。
+function parseJSONStrict(text) {
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new HttpError(502, (text || '').trim() || '响应非 JSON');
+  }
 }
 
-export async function getText(url, { timeout = 0 } = {}) {
-  return request(url, {}, timeout);
+export async function getJSON(url, { timeout = 0, signal = null } = {}) {
+  const text = await request(url, {}, timeout, signal);
+  return parseJSONStrict(text);
+}
+
+export async function getText(url, { timeout = 0, signal = null } = {}) {
+  return request(url, {}, timeout, signal);
+}
+
+// 通用并发限流池: 避免大集群下瞬间并发打出几十个 /api/proxy.json 拖垮浏览器与后端
+export async function runPool(items, concurrency, worker, { signal = null } = {}) {
+  const list = Array.from(items || []);
+  const results = new Array(list.length);
+  if (list.length === 0) return results;
+  let next = 0;
+  const workers = Math.min(Math.max(1, concurrency || 6), list.length);
+  await Promise.all(Array.from({ length: workers }, async () => {
+    while (next < list.length) {
+      if (signal && signal.aborted) return;
+      const idx = next++;
+      results[idx] = await worker(list[idx], idx);
+    }
+  }));
+  return results;
+}
+
+// 外部脚本按需加载器(用于 SPA 切换进入 Mapping 时加载 world.js 等)
+const loadedScripts = new Map();
+export function ensureScript(src) {
+  if (loadedScripts.has(src)) return loadedScripts.get(src);
+  const existing = Array.from(document.scripts).find((s) => s.getAttribute('src') === src);
+  if (existing && existing.dataset.loaded === '1') {
+    const p = Promise.resolve();
+    loadedScripts.set(src, p);
+    return p;
+  }
+  const p = new Promise((resolve, reject) => {
+    const el = existing || document.createElement('script');
+    const done = () => { el.dataset.loaded = '1'; resolve(); };
+    if (existing) {
+      // 已存在于 HTML 中(如直接打开 mapping.html)，若已执行完则直接返回
+      if (src.includes('world.js') && window.echarts && window.echarts.getMap && window.echarts.getMap('world')) {
+        done();
+        return;
+      }
+      existing.addEventListener('load', done, { once: true });
+      existing.addEventListener('error', reject, { once: true });
+      // 兜底: 若 load 事件在监听前已触发
+      setTimeout(done, 800);
+      return;
+    }
+    el.src = src;
+    el.async = true;
+    el.onload = done;
+    el.onerror = reject;
+    document.head.appendChild(el);
+  });
+  loadedScripts.set(src, p);
+  return p;
 }
 
 // 与 jQuery 1.7 $.post 逐字节一致: encodeURIComponent 后 %20 → '+'
@@ -39,13 +107,13 @@ export function jqParam(data) {
     .replace(/%20/g, '+');
 }
 
-export async function postForm(url, data = {}, { timeout = 0 } = {}) {
+export async function postForm(url, data = {}, { timeout = 0, signal = null } = {}) {
   const text = await request(url, {
     method: 'POST',
     headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
     body: jqParam(data),
-  }, timeout);
-  return JSON.parse(text);
+  }, timeout, signal);
+  return parseJSONStrict(text);
 }
 
 export function errorText(e, fallback = '请求失败') {
@@ -198,9 +266,10 @@ export function meshQueryString(mins, custom) {
   }
   return '?mins=' + (mins || 15);
 }
-export function proxyMeshUrl(addr, port, mins, custom) {
+export function proxyMeshUrl(addr, port, mins, custom, proxyTimeoutSec = 0) {
   const qs = meshQueryString(mins, custom);
-  return '/api/proxy.json?g=http://' + addr + ':' + port + '/api/pingmesh.json' + qs.replace(/&/g, '%26');
+  const tParam = proxyTimeoutSec > 0 ? `t=${proxyTimeoutSec}&` : '';
+  return `/api/proxy.json?${tParam}g=http://${addr}:${port}/api/pingmesh.json${qs.replace(/&/g, '%26')}`;
 }
 export function rangeQueryString(range) {
   return '?start=' + encodeURIComponent(range.start) + '&end=' + encodeURIComponent(range.end);

@@ -3,12 +3,16 @@ import { Box, Link, Radio, Table, TableBody, TableCell, TableHead, TableRow } fr
 import { Badge, Spinner } from '../../components/ui';
 import { getJSON } from '../../api';
 import { mono, palette } from '../../theme';
-import { buildTargetRows, buildWatcherRows, groupNames, probeSummary, saveNode, trim } from './logic';
+import { PROBE_CYCLE_SEC, buildTargetRows, buildWatcherRows, groupNames, maxOcc, minToSec, probeSummary, ruleError, ruleSentence, saveNode, secToMin, trim } from './logic';
 import { Btn, Chk, Field, Input, Modal, Spacer, flexRow, gridCols, hintSx, plainSx, tableSx } from './ui';
 
-const TA_DEFAULT = { delay: '200', loss: '30', jitter: '', sec: '900', num: '3', src: '', pint: '', pcnt: '' };
+const TA_DEFAULT = { delay: '200', rise: '80', loss: '30', jitter: '', sec: '900', num: '3', src: '', pint: '', pcnt: '' };
 const sectionLabel = { fontSize: 13, fontWeight: 600, color: palette.text2, m: 0 };
 const cellIn = { '& .MuiOutlinedInput-input': { padding: '4px 8px' } };
+const taGroupSx = { display: 'inline-flex', alignItems: 'center', gap: '4px' };
+const taLabSx = { fontSize: 12, color: palette.text2, whiteSpace: 'nowrap' };
+const taUnitSx = { fontSize: 11, color: palette.text3 };
+const ruleCellIn = { '& .MuiOutlinedInput-input': { padding: '4px 6px', textAlign: 'center' } };
 
 function TypeOpt({ value, cur, onPick, title, desc }) {
   const on = cur === value;
@@ -28,6 +32,8 @@ function TypeOpt({ value, cur, onPick, title, desc }) {
 export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoImport }) {
   const [st, setSt] = useState(null);
   const [ta, setTa] = useState(TA_DEFAULT);
+  const [taMore, setTaMore] = useState(false);
+  const [showHelp, setShowHelp] = useState(true);
   const [asnBox, setAsnBox] = useState(null);
   const asnSeq = useRef(0);
 
@@ -91,7 +97,7 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
     const pcnt = ta.pcnt.trim();
     mapRows((r) => {
       if (!r.on) return null;
-      const p = { delay: ta.delay, loss: ta.loss, sec: ta.sec, num: ta.num };
+      const p = { delay: ta.delay, rise: ta.rise, loss: ta.loss, sec: ta.sec, num: ta.num };
       if (j !== '') p.jitter = j;
       if (sip !== '') p.src = sip;
       if (pint !== '') p.pint = pint;
@@ -146,6 +152,27 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
       </Field>
 
       <Box sx={{ display: st.type === 'probe' ? 'block' : 'none' }}>
+        <Box sx={{ border: `1px solid ${palette.border}`, borderRadius: '10px', background: palette.primarySoft, p: showHelp ? '12px 14px' : '8px 14px', mb: 1.25 }}>
+          <Box sx={{ ...flexRow }}>
+            <Box component="span" sx={{ fontSize: 13.5, fontWeight: 700, color: palette.text }}>监测与告警是怎么工作的</Box>
+            <Spacer />
+            <Link component="button" type="button" underline="none" onClick={() => setShowHelp((v) => !v)} sx={{ fontSize: 12.5 }}>{showHelp ? '收起 ▲' : '展开说明 ▾'}</Link>
+          </Box>
+          {showHelp && (
+            <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 1, mt: 1, '@media (max-width:720px)': { gridTemplateColumns: '1fr' } }}>
+              {[
+                ['①  持续探测', '本节点每 ' + PROBE_CYCLE_SEC + ' 秒 PING 一次所勾选的目标, 记录延迟 / 丢包 / 抖动, 每 ' + PROBE_CYCLE_SEC + ' 秒入库 1 个采样点。'],
+                ['②  回看窗口', '判定时只看「最近 N 分钟」内的采样点 —— 这就是下方的「回看」, 和探测频率无关。'],
+                ['③  累计触发', '窗口内超过阈值的采样点累计到「超标次数」时才告警, 用来过滤偶发抖动、避免误报。'],
+              ].map(([t, d]) => (
+                <Box key={t} sx={{ background: '#fff', border: `1px solid ${palette.border}`, borderRadius: '8px', p: '9px 11px' }}>
+                  <Box sx={{ fontSize: 12.5, fontWeight: 700, color: palette.primary, mb: '3px' }}>{t}</Box>
+                  <Box sx={{ fontSize: 12, color: palette.text2, lineHeight: 1.55 }}>{d}</Box>
+                </Box>
+              ))}
+            </Box>
+          )}
+        </Box>
         <Box sx={{ ...flexRow, mb: 1, flexWrap: 'wrap' }}>
           <Box component="label" sx={sectionLabel}>本节点监测哪些目标</Box>
           <Spacer />
@@ -156,41 +183,65 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
           <Btn sm onClick={() => visOp((r) => ({ on: r.probe }))}>仅探测节点</Btn>
           <Btn sm onClick={() => visOp((r) => (r.mutual !== null ? { mutual: true } : {}))}>互PING全选</Btn>
         </Box>
-        <Box sx={{ ...flexRow, mb: 1, flexWrap: 'wrap', background: palette.bg, borderRadius: '8px', p: '8px 12px' }}>
-          <Box component="span" sx={{ color: palette.text3, fontSize: 12.5 }}>阈值批量套用:</Box>
-          <Input dense type="number" width={90} value={ta.delay} onChange={(v) => setTa({ ...ta, delay: v })} title="延迟阈值(ms)" />
-          <Box component="span" sx={{ color: palette.text3, fontSize: 11 }}>ms</Box>
-          <Input dense type="number" width={75} value={ta.loss} onChange={(v) => setTa({ ...ta, loss: v })} title="丢包阈值(%)" />
-          <Box component="span" sx={{ color: palette.text3, fontSize: 11 }}>%</Box>
-          <Input dense type="number" width={75} value={ta.jitter} onChange={(v) => setTa({ ...ta, jitter: v })} placeholder="抖动" title="抖动阈值(ms), 留空不套用" />
-          <Box component="span" sx={{ color: palette.text3, fontSize: 11 }}>ms抖</Box>
-          <Input dense type="number" width={90} value={ta.sec} onChange={(v) => setTa({ ...ta, sec: v })} title="检测窗口(秒)" />
-          <Box component="span" sx={{ color: palette.text3, fontSize: 11 }}>秒</Box>
-          <Input dense type="number" width={70} value={ta.num} onChange={(v) => setTa({ ...ta, num: v })} title="触发次数" />
-          <Box component="span" sx={{ color: palette.text3, fontSize: 11 }}>次</Box>
-          <Input dense isMono width={120} value={ta.src} onChange={(v) => setTa({ ...ta, src: v })} placeholder="源IP" title="探测源IP(双网口分路), 留空不套用" />
-          <Input dense type="number" width={70} value={ta.pint} onChange={(v) => setTa({ ...ta, pint: v })} placeholder="间隔" title="链路探测间隔(ms), 留空不套用" />
-          <Input dense type="number" width={65} value={ta.pcnt} onChange={(v) => setTa({ ...ta, pcnt: v })} placeholder="包数" title="链路探测包数, 留空不套用" />
-          <Btn sm primary onClick={applyTa}>套用到已勾选</Btn>
-          <Box component="span" sx={{ color: palette.text3, fontSize: 12, ml: 'auto' }}>已勾选 {onCount} / {allRows.length}</Box>
+        <Box sx={{ mb: 1, background: palette.bg, borderRadius: '10px', p: '10px 12px' }}>
+          <Box sx={{ ...flexRow, flexWrap: 'wrap', rowGap: 1 }}>
+            <Box component="span" sx={{ color: palette.text2, fontSize: 12.5, fontWeight: 600 }}>批量设置:</Box>
+            <Box sx={taGroupSx}>
+              <Box component="span" sx={taLabSx}>延迟&gt;</Box>
+              <Input dense type="number" width={72} value={ta.delay} onChange={(v) => setTa({ ...ta, delay: v })} />
+              <Box component="span" sx={taUnitSx}>ms</Box>
+            </Box>
+            <Box sx={taGroupSx}>
+              <Box component="span" sx={taLabSx} title="相对该专线近24h基线的涨幅: 延迟 ≥ 基线×(1+涨幅/100) 即判异常。本地/低延迟专线按自身常态判定, 不受绝对阈值一刀切; 留空/0=只用绝对延迟阈值">较基线升&gt;</Box>
+              <Input dense type="number" width={56} value={ta.rise} onChange={(v) => setTa({ ...ta, rise: v })} placeholder="关" />
+              <Box component="span" sx={taUnitSx}>%</Box>
+            </Box>
+            <Box sx={taGroupSx}>
+              <Box component="span" sx={taLabSx}>丢包&gt;</Box>
+              <Input dense type="number" width={62} value={ta.loss} onChange={(v) => setTa({ ...ta, loss: v })} />
+              <Box component="span" sx={taUnitSx}>%</Box>
+            </Box>
+            <Box sx={{ width: 1, height: 20, background: palette.border, mx: '2px' }} />
+            <Box sx={taGroupSx}>
+              <Box component="span" sx={taLabSx}>回看</Box>
+              <Input dense type="number" width={60} value={secToMin(ta.sec)} onChange={(v) => setTa({ ...ta, sec: minToSec(v) })} />
+              <Box component="span" sx={taUnitSx}>分</Box>
+            </Box>
+            <Box sx={taGroupSx}>
+              <Box component="span" sx={taLabSx}>超标</Box>
+              <Input dense type="number" width={56} value={ta.num} onChange={(v) => setTa({ ...ta, num: v })} />
+              <Box component="span" sx={taUnitSx}>次</Box>
+            </Box>
+            <Link component="button" type="button" underline="none" onClick={() => setTaMore((v) => !v)} sx={{ fontSize: 12.5 }}>{taMore ? '更多 ▲' : '更多 ▾'}</Link>
+            <Btn sm primary onClick={applyTa}>套用到已勾选 {onCount}</Btn>
+            <Box component="span" sx={{ color: palette.text3, fontSize: 12, ml: 'auto' }}>已勾选 {onCount} / {allRows.length}</Box>
+          </Box>
+          {taMore && (
+            <Box sx={{ ...flexRow, flexWrap: 'wrap', rowGap: 1, mt: 1, pt: 1, borderTop: `1px dashed ${palette.border}` }}>
+              <Box component="span" sx={{ color: palette.text3, fontSize: 12 }}>高级(留空=不改):</Box>
+              <Box sx={taGroupSx}><Box component="span" sx={taLabSx}>抖动&gt;</Box><Input dense type="number" width={62} value={ta.jitter} onChange={(v) => setTa({ ...ta, jitter: v })} placeholder="空" /><Box component="span" sx={taUnitSx}>ms</Box></Box>
+              <Box sx={taGroupSx}><Box component="span" sx={taLabSx}>源IP</Box><Input dense isMono width={118} value={ta.src} onChange={(v) => setTa({ ...ta, src: v })} placeholder="默认路由" /></Box>
+              <Box sx={taGroupSx}><Box component="span" sx={taLabSx}>探测间隔</Box><Input dense type="number" width={66} value={ta.pint} onChange={(v) => setTa({ ...ta, pint: v })} placeholder="默" /><Box component="span" sx={taUnitSx}>ms</Box></Box>
+              <Box sx={taGroupSx}><Box component="span" sx={taLabSx}>包数</Box><Input dense type="number" width={56} value={ta.pcnt} onChange={(v) => setTa({ ...ta, pcnt: v })} placeholder="默" /></Box>
+            </Box>
+          )}
+          <Box sx={{ fontSize: 12, color: palette.text3, mt: '7px' }}>{ruleSentence({ delay: ta.delay, rise: ta.rise, loss: ta.loss, jitter: taMore ? ta.jitter : '', sec: ta.sec, num: ta.num })}</Box>
         </Box>
         <Box sx={{ maxHeight: 360, overflowY: 'auto', border: `1px solid ${palette.border}`, borderRadius: '10px' }}>
           <Table sx={tableSx}>
             <TableHead>
               <TableRow>
-                <TableCell sx={{ width: 64 }}>我监测它</TableCell><TableCell>目标节点</TableCell>
-                <TableCell sx={{ width: 100 }} title="勾选后对方节点也会监测本节点, 形成互PING">互PING</TableCell>
-                <TableCell>延迟(ms)</TableCell><TableCell>丢包率(%)</TableCell>
-                <TableCell title="抖动阈值, 留空不检查; IPLC/IEPL 专线建议 5~20ms">抖动(ms)</TableCell>
-                <TableCell title="判定告警时回看多久的数据(秒), 数据每分钟1个点, 需 ≥ 次数×60; 与探测频率无关">窗口(秒) ⓘ</TableCell>
-                <TableCell title="窗口内出现几个异常分钟才告警">次数</TableCell>
-                <TableCell title="双网口分路监控: 指定从本节点哪个网口IP发起探测(公网口/专线口), 留空走系统默认路由">源IP</TableCell>
-                <TableCell title="按链路覆盖探测间隔/包数/超时/包大小, 未设置时使用基础设置中的全局默认">探测参数</TableCell>
+                <TableCell sx={{ width: 56 }}>我监测它</TableCell><TableCell>目标节点</TableCell>
+                <TableCell sx={{ width: 92 }} title="勾选后对方节点也会监测本节点, 形成互PING">互PING</TableCell>
+                <TableCell sx={{ width: 108 }} title="窗口内平均延迟达到该值即记一个异常采样点">延迟 &gt; (ms)</TableCell>
+                <TableCell sx={{ width: 108 }} title="窗口内丢包率达到该值即记一个异常采样点; 设 100 表示完全不通才算">丢包 &gt; (%)</TableCell>
+                <TableCell sx={{ width: 230 }} title="判定窗口(回看最近多少分钟) + 触发次数(窗口内超标采样点累计达到几个才告警)">告警规则</TableCell>
+                <TableCell sx={{ width: 76 }} title="抖动阈值 / 源IP / 链路探测参数等高级选项">高级</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
               {st.groups.length === 0 && (
-                <TableRow><TableCell colSpan={10} sx={{ color: palette.text3, p: '14px !important' }}>暂无其他节点，请先添加</TableCell></TableRow>
+                <TableRow><TableCell colSpan={7} sx={{ color: palette.text3, p: '14px !important' }}>暂无其他节点，请先添加</TableCell></TableRow>
               )}
               {st.groups.map((gr) => {
                 const visRows = gr.rows.filter(vis);
@@ -201,13 +252,16 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
                       <Chk checked={gOn > 0 && gOn === gr.rows.length} title="勾选整组"
                         onChange={(on) => mapRows((r) => (r.g === gr.group && vis(r) ? { ...r, on } : null))} />
                     </TableCell>
-                    <TableCell colSpan={9}><b style={{ fontSize: 12 }}>{gr.group}</b> <Box component="span" sx={{ color: palette.text3, fontSize: 11 }}>{gr.rows.length} 个节点</Box></TableCell>
+                    <TableCell colSpan={6}><b style={{ fontSize: 12 }}>{gr.group}</b> <Box component="span" sx={{ color: palette.text3, fontSize: 11 }}>{gr.rows.length} 个节点</Box></TableCell>
                   </TableRow>,
                   ...gr.rows.map((r) => {
                     const sum = probeSummary(r);
                     const shown = vis(r);
+                    const rerr = r.on ? ruleError(r.name, r.sec, r.num) : null;
+                    const cap = maxOcc(r.sec);
+                    const adv = r.rise || r.jitter || r.src || sum;
                     return [
-                      <TableRow key={r.addr} sx={{ display: shown ? undefined : 'none' }}>
+                      <TableRow key={r.addr} sx={{ display: shown ? undefined : 'none', opacity: r.on ? 1 : 0.6 }}>
                         <TableCell sx={{ textAlign: 'center' }}><Chk checked={r.on} onChange={(on) => updRow(r.addr, { on })} /></TableCell>
                         <TableCell>
                           <b>{r.name}</b>{' '}
@@ -221,25 +275,42 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
                         </TableCell>
                         <TableCell><Input dense type="number" value={r.delay} onChange={(v) => updRow(r.addr, { delay: v })} sx={cellIn} /></TableCell>
                         <TableCell><Input dense type="number" value={r.loss} onChange={(v) => updRow(r.addr, { loss: v })} sx={cellIn} /></TableCell>
-                        <TableCell><Input dense type="number" value={r.jitter} placeholder="可空" onChange={(v) => updRow(r.addr, { jitter: v })} sx={cellIn} /></TableCell>
-                        <TableCell><Input dense type="number" value={r.sec} inputProps={{ min: 60, step: 60 }} onChange={(v) => updRow(r.addr, { sec: v })} sx={cellIn} /></TableCell>
-                        <TableCell><Input dense type="number" value={r.num} onChange={(v) => updRow(r.addr, { num: v })} sx={cellIn} /></TableCell>
-                        <TableCell><Input dense isMono value={r.src} placeholder="默认" onChange={(v) => updRow(r.addr, { src: v })} sx={{ ...cellIn, minWidth: 110 }} /></TableCell>
+                        <TableCell>
+                          <Box sx={{ display: 'flex', alignItems: 'center', gap: '4px', whiteSpace: 'nowrap' }}>
+                            <Box component="span" sx={{ fontSize: 11.5, color: palette.text3 }}>回看</Box>
+                            <Input dense type="number" width={52} value={secToMin(r.sec)} onChange={(v) => updRow(r.addr, { sec: minToSec(v) })} sx={ruleCellIn} />
+                            <Box component="span" sx={{ fontSize: 11.5, color: palette.text3 }}>分·超</Box>
+                            <Input dense type="number" width={48} value={r.num} onChange={(v) => updRow(r.addr, { num: v })} sx={ruleCellIn} />
+                            <Box component="span" sx={{ fontSize: 11.5, color: palette.text3 }}>次</Box>
+                            {rerr
+                              ? <Box component="span" title={rerr} sx={{ color: palette.red, fontSize: 13, cursor: 'help' }}>⚠</Box>
+                              : r.on && cap > 0 && <Box component="span" title={'窗口内最多 ' + cap + ' 个采样点'} sx={{ color: palette.text3, fontSize: 11 }}>/{cap}</Box>}
+                          </Box>
+                        </TableCell>
                         <TableCell sx={{ whiteSpace: 'nowrap' }}>
-                          <Link component="button" type="button" underline="none" onClick={() => updRow(r.addr, { open: !r.open })} sx={{ fontSize: 13.5, verticalAlign: 'baseline' }}>
-                            {sum ? <><Badge tone="indigo" sx={{ fontSize: 10 }}>{sum}</Badge> ▾</> : <Box component="span" sx={{ color: palette.text3 }}>默认 ▾</Box>}
+                          <Link component="button" type="button" underline="none" onClick={() => updRow(r.addr, { open: !r.open })} sx={{ fontSize: 13, verticalAlign: 'baseline', color: adv ? palette.primary : palette.text3 }}>
+                            {adv ? '已设 ▾' : '默认 ▾'}
                           </Link>
                         </TableCell>
                       </TableRow>,
                       <TableRow key={'p|' + r.addr} sx={{ display: r.open ? undefined : 'none', background: '#f8fafc' }}>
                         <TableCell />
-                        <TableCell colSpan={9} sx={{ p: '8px 12px !important' }}>
-                          <Box sx={{ '& .MuiFormControl-root': { verticalAlign: 'middle' } }}>
-                            <Box component="span" sx={{ color: palette.text3, fontSize: 12, mr: '6px' }}>本链路探测参数(留空=全局默认):</Box>
-                            间隔 <Input dense type="number" width={90} value={r.pint} placeholder={String(g.Pinginterval || 2500)} onChange={(v) => updRow(r.addr, { pint: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} /> ms　
-                            包数 <Input dense type="number" width={75} value={r.pcnt} placeholder={String(g.Pingcount || 20)} onChange={(v) => updRow(r.addr, { pcnt: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} />　
-                            超时 <Input dense type="number" width={90} value={r.ptimeout} placeholder={String(g.Pingtimeout || 3000)} onChange={(v) => updRow(r.addr, { ptimeout: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} /> ms　
-                            包大小 <Input dense type="number" width={80} value={r.psize} placeholder={String(g.Pingsize || 56)} onChange={(v) => updRow(r.addr, { psize: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} /> 字节
+                        <TableCell colSpan={6} sx={{ p: '10px 12px !important' }}>
+                          <Box sx={{ fontSize: 12, color: palette.text2, mb: '8px' }}>{ruleSentence(r)}</Box>
+                          <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 16px', '& .MuiFormControl-root': { verticalAlign: 'middle' } }}>
+                            <Box component="span" sx={{ color: palette.text3, fontSize: 12 }} title="相对该专线近24h基线的涨幅: 延迟 ≥ 基线×(1+涨幅/100) 即判异常; 留空/0=仅用绝对延迟阈值">较基线升&gt;
+                              <Input dense type="number" width={64} value={r.rise} placeholder="关" onChange={(v) => updRow(r.addr, { rise: v })} sx={{ mx: '4px', '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} />%</Box>
+                            <Box component="span" sx={{ color: palette.text3, fontSize: 12 }}>抖动&gt;
+                              <Input dense type="number" width={70} value={r.jitter} placeholder="不检查" onChange={(v) => updRow(r.addr, { jitter: v })} sx={{ mx: '4px', '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} />ms</Box>
+                            <Box component="span" sx={{ color: palette.text3, fontSize: 12 }}>源IP(双网口)
+                              <Input dense isMono width={130} value={r.src} placeholder="默认路由" onChange={(v) => updRow(r.addr, { src: v })} sx={{ mx: '4px', '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} /></Box>
+                          </Box>
+                          <Box sx={{ mt: '8px', pt: '8px', borderTop: `1px dashed ${palette.border}`, display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 12px', '& .MuiFormControl-root': { verticalAlign: 'middle' } }}>
+                            <Box component="span" sx={{ color: palette.text3, fontSize: 12, mr: '2px' }}>本链路探测参数(留空=全局默认):</Box>
+                            间隔 <Input dense type="number" width={84} value={r.pint} placeholder={String(g.Pinginterval || 2500)} onChange={(v) => updRow(r.addr, { pint: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} /> ms
+                            包数 <Input dense type="number" width={70} value={r.pcnt} placeholder={String(g.Pingcount || 20)} onChange={(v) => updRow(r.addr, { pcnt: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} />
+                            超时 <Input dense type="number" width={84} value={r.ptimeout} placeholder={String(g.Pingtimeout || 3000)} onChange={(v) => updRow(r.addr, { ptimeout: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} /> ms
+                            包大小 <Input dense type="number" width={76} value={r.psize} placeholder={String(g.Pingsize || 56)} onChange={(v) => updRow(r.addr, { psize: v })} sx={{ '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} /> 字节
                           </Box>
                         </TableCell>
                       </TableRow>,
@@ -251,8 +322,9 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
           </Table>
         </Box>
         <Box sx={plainSx}>
-          按分组批量勾选：点击分组行的复选框。单向监测：勾选「我监测它」。互 PING：目标也是探测节点时再勾选「互PING」（对方用默认阈值）。<br />
-          报警规则：「窗口」= 判定告警时回看多久的数据（与探测频率无关，探测频率在「探测参数」里调）。窗口内延迟/丢包/抖动<b>达到阈值</b>的分钟数<b>达到「次数」</b>即报警；每分钟 1 个数据点，故 窗口秒数 ≥ 次数×60；丢包阈值设 100 表示完全不通才报。
+          勾选「我监测它」即让本节点监测该目标；点击分组行的复选框可整组勾选。「互PING」= 对方(也是探测节点)同时反向监测本节点，用默认阈值。<br />
+          「告警规则」读作：<b>最近「回看」分钟内，延迟/丢包/抖动超标的采样点累计达到「超标」次，就告警</b>。采样每 {PROBE_CYCLE_SEC} 秒 1 个，所以窗口内最多 回看分钟×{Math.round(60 / PROBE_CYCLE_SEC)} 个采样点，「超标次数」不能超过这个上限（超了会提示 ⚠）。想调探测快慢，请展开「高级」改探测间隔。<br />
+          <b>较基线升&gt;</b> 是专线动态阈值：延迟一旦超过该专线近 24 小时基线的设定涨幅即判异常，与绝对延迟阈值取「谁先触发算谁」。这样 15ms 的本地专线涨到 30ms 会立刻报警，而 180ms 的跨洋专线也不会因天生高延迟而误报；留空或 0 表示只用绝对延迟阈值。
         </Box>
       </Box>
 

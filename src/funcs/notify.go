@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -34,6 +34,7 @@ var ChannelTypes = map[string]bool{
 // alertMsg 结构化告警内容, 各通道按自身格式渲染
 type alertMsg struct {
 	Kind      string // alert | recovery | reminder | mute_expired | test
+	Severity  string // critical | warning (空值向后兼容按 critical 对待)
 	Recovered bool
 	Title     string
 	Link      string      // A → B
@@ -122,14 +123,32 @@ func NotifyBuilt(m alertMsg) {
 	dispatchAlert(m, g.AlertLog{}, m.Kind)
 }
 
+// recoverNotify 捕获通知发送协程里的 panic, 避免第三方通道/邮件异常使整个进程退出。
+func recoverNotify(what string) {
+	if r := recover(); r != nil {
+		seelog.Error("[func:dispatchAlert] ", what, " panic recovered: ", r)
+	}
+}
+
 func dispatchAlert(m alertMsg, l g.AlertLog, kind string) {
+	// 并发派发前先在 CfgLock 下快照所需配置, 避免与配置热加载(替换 Cfg)并发读 map/slice 竞争
+	g.CfgLock.RLock()
+	alert := make(map[string]string, len(g.Cfg.Alert))
+	for k, v := range g.Cfg.Alert {
+		alert[k] = v
+	}
+	channels := make([]g.AlertChannel, len(g.Cfg.Channels))
+	copy(channels, g.Cfg.Channels)
+	g.CfgLock.RUnlock()
+
 	// 邮件
-	if g.Cfg.Alert["SendEmailAccount"] != "" && g.Cfg.Alert["SendEmailPassword"] != "" &&
-		g.Cfg.Alert["EmailHost"] != "" && g.Cfg.Alert["RevcEmailList"] != "" {
+	if alert["SendEmailAccount"] != "" && alert["SendEmailPassword"] != "" &&
+		alert["EmailHost"] != "" && alert["RevcEmailList"] != "" {
 		go func() {
+			defer recoverNotify("mail")
 			title := m.Title + " " + m.Link + " - ZENLENET PingMesh"
-			if err := SendMail(g.Cfg.Alert["SendEmailUser"], g.Cfg.Alert["SendEmailAccount"], g.Cfg.Alert["SendEmailPassword"],
-				g.Cfg.Alert["EmailHost"], g.Cfg.Alert["RevcEmailList"], title, htmlMail(m, l)); err != nil {
+			if err := SendMail(alert["SendEmailUser"], alert["SendEmailAccount"], alert["SendEmailPassword"],
+				alert["EmailHost"], alert["RevcEmailList"], title, htmlMail(m, l)); err != nil {
 				seelog.Error("[func:NotifyAll] send mail error ", err)
 			}
 		}()
@@ -156,12 +175,13 @@ func dispatchAlert(m alertMsg, l g.AlertLog, kind string) {
 			payload["where"] = f[1]
 		}
 	}
-	for _, ch := range g.Cfg.Channels {
+	for _, ch := range channels {
 		if !ch.Enabled {
 			continue
 		}
 		c := ch
 		go func() {
+			defer recoverNotify("channel:" + c.Type)
 			if body, err := sendRich(c, m, payload); err != nil {
 				seelog.Error("[func:NotifyAll] channel ", c.Type, "(", c.Name, ") error: ", err, " resp: ", body)
 			} else {
@@ -322,10 +342,13 @@ func htmlMail(m alertMsg, l g.AlertLog) string {
 	if m.Recovered {
 		color, bg = "#047857", "#ecfdf5"
 	}
+	escMultiline := func(s string) string {
+		return strings.ReplaceAll(html.EscapeString(s), "\n", "<br/>")
+	}
 	var rows strings.Builder
 	for _, f := range m.Fields {
-		rows.WriteString(`<tr><td style="padding:7px 12px;color:#64748b;font-size:13px;white-space:nowrap">` + f[0] +
-			`</td><td style="padding:7px 12px;color:#0f172a;font-size:13px;font-weight:600">` + f[1] + `</td></tr>`)
+		rows.WriteString(`<tr><td style="padding:7px 12px;color:#64748b;font-size:13px;white-space:nowrap">` + html.EscapeString(f[0]) +
+			`</td><td style="padding:7px 12px;color:#0f172a;font-size:13px;font-weight:600">` + escMultiline(f[1]) + `</td></tr>`)
 	}
 	mtr := ""
 	if !m.Recovered && l.Tracert != "" {
@@ -334,8 +357,8 @@ func htmlMail(m alertMsg, l g.AlertLog) string {
 	return `<div style="font-family:-apple-system,'PingFang SC','Microsoft YaHei',Arial,sans-serif;max-width:620px;margin:0 auto;padding:16px">
 <div style="border:1px solid #e2e8f0;border-radius:14px;overflow:hidden">
   <div style="background:` + bg + `;padding:18px 22px;border-bottom:1px solid #e2e8f0">
-    <div style="font-size:17px;font-weight:700;color:` + color + `">` + m.Title + `</div>
-    <div style="font-size:14px;color:#334155;margin-top:4px">` + m.Link + `</div>
+    <div style="font-size:17px;font-weight:700;color:` + color + `">` + html.EscapeString(m.Title) + `</div>
+    <div style="font-size:14px;color:#334155;margin-top:4px">` + html.EscapeString(m.Link) + `</div>
   </div>
   <table style="width:100%;border-collapse:collapse;background:#ffffff">` + rows.String() + `</table>
   ` + mtr + `
@@ -360,7 +383,7 @@ func mtrHtmlTable(tracert string) string {
 			loss = float64(hop.Loss) / float64(hop.Send) * 100
 		}
 		b.WriteString(fmt.Sprintf(`<tr style="border-top:1px solid #f1f5f9"><td style="padding:4px 6px">%d</td><td>%s</td><td>%.1f</td><td>%d</td><td>%.1f</td><td>%.1f</td></tr>`,
-			i+1, hop.Host, loss, hop.Send, float64(hop.Avg.Nanoseconds())/1e6, float64(hop.Wrst.Nanoseconds())/1e6))
+			i+1, html.EscapeString(hop.Host), loss, hop.Send, float64(hop.Avg.Nanoseconds())/1e6, float64(hop.Wrst.Nanoseconds())/1e6))
 	}
 	b.WriteString(`</table></div>`)
 	return b.String()
@@ -386,7 +409,7 @@ func postJson(u string, payload interface{}) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	client := http.Client{Timeout: 10 * time.Second}
+	client := g.NewHTTPClient(10 * time.Second)
 	resp, err := client.Post(u, "application/json", bytes.NewReader(data))
 	if err != nil {
 		// url.Error 会带上完整 URL(含 Telegram bot token / 钉钉 access_token 等), 写日志前去掉

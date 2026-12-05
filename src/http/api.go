@@ -1,8 +1,9 @@
 package http
 
 import (
-	"bytes"
+	"crypto/sha256"
 	"database/sql"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"github.com/cihub/seelog"
@@ -34,7 +35,7 @@ func configApiRoutes() {
 		}
 		r.ParseForm()
 		nconf := g.Config{}
-		cfgJson, _ := json.Marshal(g.Cfg)
+		cfgJson, _ := g.MarshalConfig()
 		json.Unmarshal(cfgJson, &nconf)
 		// 管理员可见接入令牌; 非管理员隐藏。
 		// 敏感字段: 仅管理员明文可见; 节点加密同步(AgentSigned)拿完整配置后加密返回。
@@ -45,21 +46,25 @@ func configApiRoutes() {
 		if !AuthAdmin(r) && !AgentSigned(r) {
 			maskConfigSecrets(&nconf)
 		}
-		//fmt.Print(g.Cfg.Alert["SendEmailPassword"])
 		onconf, _ := json.Marshal(nconf)
 		// 节点签名请求且声明 enc=1: 配置同步走 AES-256-GCM 加密载荷
 		if AgentSigned(r) {
-			if enc, err := g.EncryptPayload(onconf, g.Cfg.Password); err == nil {
+			if enc, err := g.EncryptPayload(onconf, g.GetPassword()); err == nil {
 				w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
 				fmt.Fprintln(w, enc)
 				return
 			}
 		}
-		var out bytes.Buffer
-		json.Indent(&out, onconf, "", "\t")
-		o := out.String()
-		w.Header().Set("Content-Type", "application/json")
-		fmt.Fprintln(w, o)
+		sum := sha256.Sum256(onconf)
+		etag := `"` + hex.EncodeToString(sum[:8]) + `"`
+		w.Header().Set("ETag", etag)
+		w.Header().Set("Cache-Control", "no-cache")
+		if inm := strings.TrimSpace(r.Header.Get("If-None-Match")); inm == etag || inm == "W/"+etag {
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		w.Write(onconf)
 	})
 
 	//Ping数据API
@@ -326,59 +331,59 @@ func configApiRoutes() {
 		}
 		listpreout := []string{}
 		datapreout := []g.AlertLog{}
-		querySql := "select date(logtime) as ldate from alertlog group by date(logtime) order by logtime desc"
-		rows, err := g.Db.Query(querySql)
-		seelog.Debug("[func:/api/alert.json] Query ", querySql)
-		if err != nil {
-			seelog.Error("[func:/api/alert.json] Query ", err)
-		} else {
-			for rows.Next() {
-				l := new(DateList)
-				err := rows.Scan(&l.Ldate)
-				if err != nil {
-					seelog.Error("[/api/alert.json] Rows", err)
-					continue
-				}
-				listpreout = append(listpreout, l.Ldate)
-			}
-			rows.Close()
-		}
-		querySql = "select rowid,logtime,targetname,targetip,tracert,ifnull(ack,0),ifnull(ackby,''),ifnull(ackreason,''),ifnull(acktime,''),ifnull(alerttype,''),ifnull(reason,''),ifnull(tag,''),ifnull(avgdelay,0),ifnull(loss,0),ifnull(jitter,0) from alertlog where logtime between ? and ? order by logtime desc limit 1000"
-		rows, err = g.Db.Query(querySql, rangeStart, rangeEnd)
-		seelog.Debug("[func:/api/alert.json] Query ", querySql)
-		if err != nil {
-			seelog.Error("[func:/api/alert.json] Query ", err)
-		} else {
-			tagTotal := map[string]int{}
-			trows, terr := g.Db.Query("select tag, count(1) from alertlog where ifnull(tag,'') != '' group by tag")
-			if terr == nil {
-				for trows.Next() {
-					var tag string
-					var cnt int
-					if trows.Scan(&tag, &cnt) == nil {
-						tagTotal[tag] = cnt
+		// 仅在需要日期目录时查最近 90 天，避免全表 GROUP BY 拖慢报警页加载
+		if r.FormValue("dates") == "1" {
+			querySql := "select distinct substr(logtime,1,10) as ldate from alertlog order by ldate desc limit 90"
+			rows, err := g.Db.Query(querySql)
+			if err != nil {
+				seelog.Error("[func:/api/alert.json] Query ", err)
+			} else {
+				for rows.Next() {
+					l := new(DateList)
+					if rows.Scan(&l.Ldate) == nil {
+						listpreout = append(listpreout, l.Ldate)
 					}
 				}
-				trows.Close()
+				rows.Close()
 			}
+		}
+		limit := 500
+		if lv, err := strconv.Atoi(r.FormValue("limit")); err == nil && lv > 0 {
+			if lv > 1000 {
+				lv = 1000
+			}
+			limit = lv
+		}
+		querySql := "select rowid,logtime,targetname,targetip,tracert,ifnull(ack,0),ifnull(ackby,''),ifnull(ackreason,''),ifnull(acktime,''),ifnull(alerttype,''),ifnull(reason,''),ifnull(tag,''),ifnull(avgdelay,0),ifnull(loss,0),ifnull(jitter,0) from alertlog where logtime between ? and ? order by logtime desc limit ?"
+		rows, err := g.Db.Query(querySql, rangeStart, rangeEnd, limit)
+		seelog.Debug("[func:/api/alert.json] Query ", querySql)
+		if err != nil {
+			seelog.Error("[func:/api/alert.json] Query ", err)
+		} else {
+			g.CfgLock.RLock()
+			selfName, selfAddr := g.Cfg.Name, g.Cfg.Addr
+			g.CfgLock.RUnlock()
+			netMap := g.SnapshotNetwork()
+			selfCfg := g.SnapshotSelfCfg()
+			tagSet := map[string]bool{}
 			for rows.Next() {
 				l := new(g.AlertLog)
 				err := rows.Scan(&l.Id, &l.Logtime, &l.Targetname, &l.Targetip, &l.Tracert, &l.Ack, &l.Ackby, &l.Ackreason, &l.Acktime,
 					&l.AlertType, &l.Reason, &l.Tag, &l.AvgDelay, &l.Loss, &l.Jitter)
-				l.Fromname = g.Cfg.Name
-				l.Fromip = g.Cfg.Addr
-				// 名称按当前配置解析: 节点改名后历史告警同步显示新名
-				if n, ok := g.Cfg.Network[l.Targetip]; ok && n.Name != "" {
-					l.Targetname = n.Name
-				}
 				if err != nil {
 					seelog.Error("[/api/alert.json] Rows", err)
 					continue
 				}
+				l.Fromname = selfName
+				l.Fromip = selfAddr
+				// 名称按当前配置解析: 节点改名后历史告警同步显示新名
+				if n, ok := netMap[l.Targetip]; ok && n.Name != "" {
+					l.Targetname = n.Name
+				}
 				// 老数据无类型时补全展示(不写回库)
 				if l.AlertType == "" || l.Tag == "" {
 					rule := map[string]string{}
-					for _, t := range g.SelfCfg.Topology {
+					for _, t := range selfCfg.Topology {
 						if t["Addr"] == l.Targetip {
 							rule = t
 							break
@@ -393,11 +398,37 @@ func configApiRoutes() {
 					}
 				}
 				if l.Tag != "" {
-					l.Occur = tagTotal[l.Tag]
+					tagSet[l.Tag] = true
 				}
 				datapreout = append(datapreout, *l)
 			}
 			rows.Close()
+			// 只按本次命中的 tag 查询复发次数(精准走 idx_alertlog_tag 索引，不再全表扫描)
+			if len(tagSet) > 0 {
+				placeholders := make([]string, 0, len(tagSet))
+				tagArgs := make([]interface{}, 0, len(tagSet))
+				for tg := range tagSet {
+					placeholders = append(placeholders, "?")
+					tagArgs = append(tagArgs, tg)
+				}
+				tagTotal := map[string]int{}
+				trows, terr := g.Db.Query("select tag, count(1) from alertlog where tag in ("+strings.Join(placeholders, ",")+") group by tag", tagArgs...)
+				if terr == nil {
+					for trows.Next() {
+						var tag string
+						var cnt int
+						if trows.Scan(&tag, &cnt) == nil {
+							tagTotal[tag] = cnt
+						}
+					}
+					trows.Close()
+				}
+				for i := range datapreout {
+					if datapreout[i].Tag != "" {
+						datapreout[i].Occur = tagTotal[datapreout[i].Tag]
+					}
+				}
+			}
 		}
 		lout, _ := json.Marshal(listpreout)
 		dout, _ := json.Marshal(datapreout)
@@ -636,7 +667,9 @@ func configApiRoutes() {
 						return true
 					}
 					if !chk("Pinterval", 10, 60000, "链路探测间隔(ms)") || !chk("Pcount", 1, 1000, "链路探测包数") ||
-						!chk("Ptimeout", 50, 10000, "链路单包超时(ms)") || !chk("Psize", 24, 1472, "链路探测包大小") {
+						!chk("Ptimeout", 50, 10000, "链路单包超时(ms)") || !chk("Psize", 24, 1472, "链路探测包大小") ||
+						!chk("Thdriseprct", 0, 100000, "相对基线涨幅(%)") || !chk("Thdloss", 0, 100, "丢包率上限(%)") ||
+						!chk("Thdjitter", 0, 100000, "抖动上限(ms)") {
 						RenderJson(w, preout)
 						return
 					}
@@ -751,15 +784,18 @@ func configApiRoutes() {
 				}
 			}
 		}
-		// 页面加载后配置已被别处改过(其他管理员或集群同步), 直接保存会把新改动悄悄覆盖掉
-		if posted, err := strconv.ParseInt(nconfig.Mode["Epoch"], 10, 64); err == nil && posted < g.GetEpoch() {
-			preout["info"] = "配置已在其他地方被修改(版本 " + strconv.FormatInt(g.GetEpoch(), 10) + "), 请刷新页面后重新修改再保存"
+		// 页面加载后配置已被别处改过(其他管理员或集群同步), 直接保存会把新改动悄悄覆盖掉。
+		// 版本校验、自增纪元与替换全局配置在同一写锁内原子执行，杜绝并发竞态。
+		g.CfgLock.Lock()
+		curEpoch, _ := strconv.ParseInt(g.Cfg.Mode["Epoch"], 10, 64)
+		if posted, err := strconv.ParseInt(nconfig.Mode["Epoch"], 10, 64); err == nil && posted < curEpoch {
+			g.CfgLock.Unlock()
+			preout["conflict"] = "true"
+			preout["info"] = "配置已在其他地方被修改(版本 " + strconv.FormatInt(curEpoch, 10) + "), 请重新拉取最新配置后再保存"
 			RenderJson(w, preout)
 			return
 		}
-		// 管理员保存属权威写入: 自增纪元, 使本次改动在集群内 LWW 收敛
 		g.BumpEpochInPlace(&nconfig)
-		g.CfgLock.Lock()
 		g.Cfg = nconfig
 		g.SelfCfg = g.Cfg.Network[g.Cfg.Addr]
 		g.CfgLock.Unlock()
@@ -769,8 +805,13 @@ func configApiRoutes() {
 			RenderJson(w, preout)
 			return
 		}
+		peers := funcs.ClusterPeerEndpoints()
+		if len(peers) > 0 {
+			go funcs.BroadcastSyncNow()
+		}
 		preout["status"] = "true"
 		preout["epoch"] = strconv.FormatInt(g.GetEpoch(), 10)
+		preout["pushTargets"] = strconv.Itoa(len(peers))
 		RenderJson(w, preout)
 	})
 
@@ -780,12 +821,15 @@ func configApiRoutes() {
 			deny(w)
 			return
 		}
+		g.CfgLock.RLock()
 		data, err := json.MarshalIndent(g.Cfg, "", "\t")
+		cfgName := g.Cfg.Name
+		g.CfgLock.RUnlock()
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
 		}
-		fname := "pingmesh-config-" + g.Cfg.Name + "-" + time.Now().Format("20060102-150405") + ".json"
+		fname := "pingmesh-config-" + cfgName + "-" + time.Now().Format("20060102-150405") + ".json"
 		w.Header().Set("Content-Type", "application/json")
 		w.Header().Set("Content-Disposition", "attachment; filename=\""+fname+"\"")
 		w.Write(data)
@@ -899,7 +943,7 @@ func configApiRoutes() {
 			http.Error(w, "Proxy Denied: 需要管理员权限", 403)
 			return
 		}
-		to := strconv.Itoa(g.Cfg.Base["Timeout"])
+		to := strconv.Itoa(g.GetBaseInt("Timeout"))
 		if len(r.Form["t"]) > 0 {
 			to = r.Form["t"][0]
 		}
@@ -908,16 +952,28 @@ func configApiRoutes() {
 			http.Error(w, "Timeout Param Error!", 406)
 			return
 		}
-		if defaultto > 30 {
-			defaultto = 30
+		// 多节点网络检测(如 MTR)耗时较长，允许放宽至 90 秒；其余接口上限 30 秒
+		maxTo := 30
+		if strings.Contains(url, "/api/tools.json") {
+			maxTo = 90
 		}
-		url = g.SignURL(url, g.Cfg.Password)
-		// 不跟随跳转: 白名单只校验了首个地址, 跳转目标可能是任意内网/元数据地址
-		client := http.Client{
+		if defaultto > maxTo {
+			defaultto = maxTo
+		}
+		url = g.SignURL(url, g.GetPassword())
+		// 不跟随跳转: 白名单只校验了首个地址, 跳转目标可能是任意内网/元数据地址。
+		// 复用共享连接池并透传 r.Context()，前端取消/切页时立即中断下游慢查询。
+		client := &http.Client{
 			Timeout:       time.Duration(defaultto) * time.Second,
+			Transport:     g.SharedTransport,
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		}
-		resp, err := client.Get(url)
+		req, err := http.NewRequestWithContext(r.Context(), http.MethodGet, url, nil)
+		if err != nil {
+			http.Error(w, "Build Remote Request Error:"+err.Error(), 503)
+			return
+		}
+		resp, err := client.Do(req)
 		if err != nil {
 			http.Error(w, "Request Remote Data Error:"+err.Error(), 503)
 			return

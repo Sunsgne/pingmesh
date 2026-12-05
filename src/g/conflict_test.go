@@ -3,6 +3,7 @@ package g
 import (
 	"os"
 	"testing"
+	"time"
 )
 
 func editAs(addr string, base Config, edit func(*Config)) Config {
@@ -42,7 +43,7 @@ func TestConflictDetection(t *testing.T) {
 	}
 	// 失败方采纳胜方: 应记录冲突
 	Cfg = loser
-	checkOverwrite(&Cfg, &winner)
+	checkOverwrite(&Cfg, &winner, Cfg.Addr)
 	list := ListConflicts()
 	if len(list) != 1 || len(list[0].Sections) != 1 || list[0].Sections[0] != "Base" {
 		t.Fatalf("expected one conflict on Base, got %+v", list)
@@ -55,7 +56,7 @@ func TestConflictDetection(t *testing.T) {
 	// 基于对方版本继续修改后再被采纳: 不算冲突
 	next := editAs(winner.Addr, loser, func(c *Config) { c.Base["Timeout"] = 9 })
 	Cfg = loser
-	checkOverwrite(&Cfg, &next)
+	checkOverwrite(&Cfg, &next, Cfg.Addr)
 	if n := len(ListConflicts()); n != 0 {
 		t.Fatalf("descendant version must not be a conflict, got %d", n)
 	}
@@ -66,4 +67,30 @@ func LocalVersionOf(c Config) CfgVersion {
 	Cfg = c
 	defer func() { Cfg = saved }()
 	return LocalVersion()
+}
+
+// TestCheckOverwriteNoDeadlockUnderWriteLock 回归: SaveCloudConfig 持有 CfgLock.Lock()
+// 期间调用 checkOverwrite, 后者绝不能再获取 CfgLock(RWMutex 非可重入会死锁整个配置子系统)。
+func TestCheckOverwriteNoDeadlockUnderWriteLock(t *testing.T) {
+	Root = t.TempDir()
+	os.MkdirAll(Root+"/conf", 0700)
+	base := Config{Port: 8899, Mode: map[string]string{"Epoch": "10"}, Base: map[string]int{"Archive": 30},
+		Network: map[string]NetworkMember{"10.0.0.1": {Addr: "10.0.0.1"}, "10.0.0.2": {Addr: "10.0.0.2"}}}
+	local := editAs("10.0.0.1", base, func(c *Config) { c.Base["Archive"] = 60 })
+	remote := editAs("10.0.0.2", base, func(c *Config) { c.Base["Refresh"] = 5 })
+
+	done := make(chan struct{})
+	go func() {
+		CfgLock.Lock()
+		defer CfgLock.Unlock()
+		Cfg = local
+		selfAddr := Cfg.Addr
+		checkOverwrite(&Cfg, &remote, selfAddr)
+		close(done)
+	}()
+	select {
+	case <-done:
+	case <-time.After(3 * time.Second):
+		t.Fatal("checkOverwrite deadlocked while CfgLock write lock was held")
+	}
 }

@@ -6,7 +6,8 @@ import {
 import { Badge, EmptyState, Mono, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
 import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
 import EChart from '../components/EChart';
-import { asnLookup, getJSON, proxyTopologyUrl, rangeQueryString } from '../api';
+import { asnLookup, getJSON, proxyTopologyUrl, rangeQueryString, runPool } from '../api';
+import { useApp } from '../boot';
 import { palette } from '../theme';
 import { applyStatus, baseOption, buildGraph, buildModel } from './topology/graph';
 import DiagDialog from './topology/DiagDialog';
@@ -85,12 +86,14 @@ export default function Topology({ config: cfg }) {
   const empty = model.count === 0;
   const [state, setState] = useState(() => initialState(model));
   const [status, setStatus] = useState({});
+  const [topoDiag, setTopoDiag] = useState(null);
   const [sound, setSound] = useState(true);
   const soundRef = useRef(sound);
   soundRef.current = sound;
   const [diag, setDiag] = useState(null);
   const lastGood = useRef({ data: [], links: [] });
 
+  const { navigate } = useApp();
   const sources = useMemo(() => Object.keys(model.nodes).filter((a) => model.nodes[a].source), [model]);
 
   const update = (patch) => {
@@ -101,23 +104,53 @@ export default function Topology({ config: cfg }) {
     });
   };
 
-  /* ----- 探测节点状态: 每个探测节点的 topology.json(所选时间窗口) ----- */
+  /* ----- 探测节点状态: 优先走单一 BFF /api/mesh/topology.json（实时模式零扇出复用主节点缓存），失败再降级逐节点拉取 ----- */
   useEffect(() => {
     if (empty) return undefined;
+    const ctrl = new AbortController();
     let alive = true;
     const init = {};
     sources.forEach((a) => { init[a] = { st: 'pending' }; });
     setStatus(init);
     const range = tw.range;
-    const timeout = ((cfg.Base || {}).Timeout || 5) * 1000;
-    sources.forEach((addr) => {
-      const url = addr === cfg.Addr ? '/api/topology.json' + rangeQueryString(range) : proxyTopologyUrl(addr, cfg.Port, range);
-      getJSON(url, { timeout })
-        .then((data) => alive && setStatus((s) => ({ ...s, [addr]: { st: 'ok', data } })))
-        .catch(() => alive && setStatus((s) => ({ ...s, [addr]: { st: 'fail' } })));
-    });
-    return () => { alive = false; };
-  }, [tw.range]); // eslint-disable-line react-hooks/exhaustive-deps
+    const isCustomOrHistory = !!tw.custom;
+    const qs = isCustomOrHistory ? rangeQueryString(range) : '';
+    const timeout = Math.max(((cfg.Base || {}).Timeout || 5) * 1000, 12000);
+
+    (async () => {
+      try {
+        const res = await getJSON('/api/mesh/topology.json' + qs, { timeout, signal: ctrl.signal });
+        if (!alive || ctrl.signal.aborted) return;
+        if (res && res.links) {
+          const failedSet = new Set(res.failed || []);
+          const next = {};
+          sources.forEach((a) => {
+            if (failedSet.has(a)) next[a] = { st: 'fail' };
+            else if (res.links[a]) next[a] = { st: 'ok', data: res.links[a] };
+            else next[a] = { st: 'fail' };
+          });
+          setStatus(next);
+          if (res.diagnosis) setTopoDiag(res.diagnosis);
+          return;
+        }
+      } catch (e) {
+        if (!alive || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
+      }
+
+      // 降级路径（兼容旧版本后端）
+      runPool(sources, 6, async (addr) => {
+        const url = addr === cfg.Addr ? '/api/topology.json' + rangeQueryString(range) : proxyTopologyUrl(addr, cfg.Port, range);
+        try {
+          const data = await getJSON(url, { timeout, signal: ctrl.signal });
+          if (alive) setStatus((s) => ({ ...s, [addr]: { st: 'ok', data } }));
+        } catch (e) {
+          if (!alive || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
+          setStatus((s) => ({ ...s, [addr]: { st: 'fail' } }));
+        }
+      }, { signal: ctrl.signal });
+    })();
+    return () => { alive = false; ctrl.abort(); };
+  }, [tw.range, tw.custom]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 自动刷新链路状态(只重新拉数据, 不整页重载, 诊断弹窗和筛选保持不变)
   useEffect(() => {
@@ -175,11 +208,29 @@ export default function Topology({ config: cfg }) {
 
   const grouped = state.view === 'group';
   const nodeOptions = useMemo(() => [''].concat(model.nodeOpts.map((o) => o.addr)), [model]);
+  const failCount = sources.filter((a) => status[a] && status[a].st === 'fail').length;
+  const staleBanner = !empty && (graph.error || failCount > 0);
   const overlayText = graph.error || (shown.data && shown.data.length === 0 ? '当前筛选条件下没有匹配的节点 / 链路' : '');
 
   return (
     <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 280px', gap: 2, alignItems: 'start', [NARROW]: { gridTemplateColumns: '1fr' } }}>
       <Panel title="拓扑" sub="实线 = 正常，红色虚线 = 告警；点击连线查看诊断 · 链路颜色按所选时间窗口内的告警判定" sx={{ minWidth: 0 }}>
+        {staleBanner && (
+          <Box sx={{
+            mb: 1.5, px: 1.5, py: 1, borderRadius: 1.5, bgcolor: '#fffbeb', border: '1px solid #fde68a',
+            color: '#92400e', fontSize: 12.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap',
+          }}>
+            <span>
+              {graph.error
+                ? '拓扑渲染数据过期（当前沿用上次有效视图）'
+                : `${failCount} / ${sources.length} 个探测节点状态拉取失败，图中部分连线可能不是最新状态`}
+            </span>
+            <Button size="small" variant="outlined" onClick={() => tw.refresh()}
+              sx={{ py: '2px', px: 1.25, fontSize: 12, minWidth: 0, color: '#92400e', borderColor: '#f59e0b' }}>
+              立即重试
+            </Button>
+          </Box>
+        )}
         <ToolbarBox>
           <TimeToolbar tw={tw} inline sx={{ flex: '1 1 auto', minWidth: 0 }} />
           <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ minWidth: 0 }}>
@@ -229,8 +280,20 @@ export default function Topology({ config: cfg }) {
               </EmptyState>
             </Box>
           ) : (
-            <Box sx={chartBoxSx}>
-              <EChart option={option} notMerge={false} height="100%" onEvents={onEvents} />
+            <Box sx={{ ...chartBoxSx, position: 'relative' }}>
+              <Box component="svg" viewBox="0 0 400 400" preserveAspectRatio="xMidYMid meet" aria-hidden
+                sx={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', opacity: 0.5 }}>
+                {[60, 100, 140, 178].map((r) => (
+                  <circle key={r} cx={200} cy={200} r={r} fill="none" stroke="#e2e8f0" strokeWidth={1} />
+                ))}
+                {Array.from({ length: 12 }).map((_, k) => {
+                  const a = (k * 30 - 90) * (Math.PI / 180);
+                  return <line key={k} x1={200} y1={200} x2={200 + 178 * Math.cos(a)} y2={200 + 178 * Math.sin(a)} stroke="#eef2f7" strokeWidth={1} />;
+                })}
+              </Box>
+              <Box sx={{ position: 'relative', height: '100%' }}>
+                <EChart option={option} notMerge={false} height="100%" onEvents={onEvents} />
+              </Box>
             </Box>
           )}
           {!empty && overlayText && (
@@ -243,35 +306,77 @@ export default function Topology({ config: cfg }) {
       </Panel>
 
       <Box sx={{ minWidth: 0 }}>
-        <Panel title="节点状态" sub={empty ? '' : sources.length + ' 个探测节点'} sx={{ mb: 2 }}
-          bodySx={{ p: '8px 0', maxHeight: 430, overflowY: 'auto' }}>
+        {topoDiag && (
+          <Panel
+            title={<>矩阵定位 {topoDiag.bad_cells > 0 ? <Badge tone="red">{(topoDiag.suspects || []).length} 处</Badge> : <Badge tone="green">正常</Badge>}</>}
+            sub={topoDiag.bad_cells > 0 ? '点击嫌疑节点聚焦一跳拓扑' : `${topoDiag.total_cells} 条监测链路均正常`}
+            sx={{ mb: 2 }}
+            bodySx={{ p: topoDiag.bad_cells > 0 ? '10px 12px' : '12px 16px' }}
+          >
+            {topoDiag.bad_cells > 0 && (topoDiag.suspects || []).length > 0 ? (
+              <Stack gap={1}>
+                {topoDiag.suspects.slice(0, 5).map((s, idx) => {
+                  const targetAddr = s.ip || '';
+                  const focused = !!targetAddr && state.qAddr === targetAddr;
+                  const title = s.kind.startsWith('node_') ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`;
+                  return (
+                    <Box key={idx} onClick={() => targetAddr && update({ view: 'all', qAddr: focused ? '' : targetAddr })}
+                      sx={{
+                        p: '8px 10px', borderRadius: '8px', cursor: targetAddr ? 'pointer' : 'default',
+                        bgcolor: focused ? '#fef2f2' : '#fff5f5',
+                        border: `1px solid ${focused ? '#ef4444' : '#fecaca'}`,
+                        transition: 'all .12s', '&:hover': { borderColor: '#ef4444' },
+                      }}>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mb: 0.4, flexWrap: 'wrap' }}>
+                        <Badge tone={s.kind.startsWith('node_') || s.kind === 'link_bi' ? 'red' : 'yellow'}>{s.kind_label}</Badge>
+                        <Box component="b" sx={{ fontSize: 12.5 }}>{title}</Box>
+                      </Box>
+                      <Box sx={{ fontSize: 11.5, color: palette.text2, lineHeight: 1.4 }}>{s.evidence}</Box>
+                    </Box>
+                  );
+                })}
+              </Stack>
+            ) : (
+              <Box sx={{ fontSize: 12.5, color: '#047857' }}>当前拓扑下无告警链路。</Box>
+            )}
+          </Panel>
+        )}
+
+        <Panel title="节点状态" sub={empty ? '' : `${sources.length} 个探测节点 · 点击聚焦`} sx={{ mb: 2 }}
+          bodySx={{ p: '8px 0', maxHeight: 380, overflowY: 'auto' }}>
           <Box component="table" sx={{
             width: '100%', borderCollapse: 'collapse', fontSize: 13.5, lineHeight: 'normal',
-            '& td': { p: '11px 16px', borderBottom: '1px solid #f1f5f9', verticalAlign: 'middle' },
+            '& td': { p: '10px 16px', borderBottom: '1px solid #f1f5f9', verticalAlign: 'middle' },
+            '& tr': { cursor: 'pointer' },
             '& tr:hover': { background: '#f8fafc' },
             '& tr:last-child td': { borderBottom: 'none' },
           }}>
             <tbody>
               {!empty && sources.map((addr) => {
                 const s = status[addr] || { st: 'pending' };
+                const focused = state.qAddr === addr;
                 return (
-                  <tr key={addr}>
+                  <tr key={addr} onClick={() => update({ view: 'all', qAddr: focused ? '' : addr })}
+                    style={focused ? { background: '#eef2ff' } : undefined}>
                     <td>
-                      {model.nodes[addr].name}<br />
+                      <Box component="span" sx={{ fontWeight: focused ? 700 : 500, color: focused ? palette.primary : 'inherit' }}>
+                        {model.nodes[addr].name}
+                      </Box><br />
                       <Mono sx={{ fontSize: 11, color: palette.text3 }}>{addr}</Mono>
                     </td>
-                    <Box component="td" sx={{ textAlign: 'right' }}>
+                    <td style={{ textAlign: 'right' }}>
                       {s.st === 'pending' && <Spinner />}
                       {s.st === 'ok' && <Badge tone="green" dot>在线</Badge>}
                       {s.st === 'fail' && <Badge tone="red" dot>不可达</Badge>}
-                    </Box>
+                    </td>
                   </tr>
                 );
               })}
             </tbody>
           </Box>
         </Panel>
-        <Button component="a" href="alerts.html" variant="outlined" fullWidth sx={{ py: '8px', fontSize: 13.5 }}>
+        <Button component="a" href="/alerts.html" onClick={(e) => { if (!e.metaKey && !e.ctrlKey) { e.preventDefault(); navigate('/alerts.html'); } }}
+          variant="outlined" fullWidth sx={{ py: '8px', fontSize: 13.5 }}>
           查看报警记录 →
         </Button>
       </Box>

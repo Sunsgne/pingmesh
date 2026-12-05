@@ -103,6 +103,7 @@ func configHealthRoutes() {
 		RenderJson(w, map[string]interface{}{
 			"status":  "ok",
 			"version": g.Cfg.Ver,
+			"commit":  g.BuildCommit,
 			"node":    g.Cfg.Name,
 			"addr":    g.Cfg.Addr,
 			"mode":    g.Cfg.Mode["Type"],
@@ -114,17 +115,32 @@ func configHealthRoutes() {
 }
 
 func StartHttp() {
+	// 启动时恢复持久化会话(发版/重启不踢在线用户)
+	loadPersistedSessions()
+	// 定期清理过期会话、登录失败计数、探测缓存、防重放 nonce 与 ASN 缓存
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			pruneAuthCaches()
+			pruneToolCaches()
+			pruneAsnCache()
+			g.PruneExpiredNonces()
+		}
+	}()
 	// 用户表被集群同步替换后, 本节点全部会话失效(凭新密码重新登录)
 	g.OnUsersReplaced = func() {
 		sessionsLock.Lock()
 		sessions = map[string]*Session{}
 		sessionsLock.Unlock()
+		clearAllPersistedSessions()
 		seelog.Info("[func:StartHttp] sessions invalidated after cluster user sync")
 	}
 	configAuthRoutes()
 	configOAuthRoutes()
 	configApiRoutes()
 	configPingmeshRoutes()
+	configMeshBFFRoutes()
 	configJoinRoutes()
 	configOpsRoutes()
 	configToolsRoutes()
@@ -138,7 +154,7 @@ func StartHttp() {
 
 	srv := &http.Server{
 		Addr:    s,
-		Handler: securityHeaders(csrfGuard(http.DefaultServeMux)),
+		Handler: securityHeaders(csrfGuard(gzipMiddleware(http.DefaultServeMux))),
 		// 防慢速攻击: 限制请求头读取时间; 节点间探测/MTR 可能较慢, 故不设过紧的总写超时
 		ReadHeaderTimeout: 15 * time.Second,
 		ReadTimeout:       60 * time.Second,

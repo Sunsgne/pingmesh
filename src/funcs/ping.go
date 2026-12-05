@@ -31,7 +31,8 @@ func Ping() {
 	}
 	defer func() { <-pingSlots }()
 
-	targets := g.SelfCfg.Ping
+	self := g.SnapshotSelfCfg()
+	targets := self.Ping
 	if len(targets) == 0 {
 		go StartAlert()
 		return
@@ -77,7 +78,10 @@ func nodePhaseOffset() time.Duration {
 		spare = 800
 	}
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(g.Cfg.Addr))
+	g.CfgLock.RLock()
+	selfAddr := g.Cfg.Addr
+	g.CfgLock.RUnlock()
+	_, _ = h.Write([]byte(selfAddr))
 	return time.Duration(h.Sum32()%uint32(spare)) * time.Millisecond
 }
 
@@ -99,18 +103,14 @@ func canPaceUniform(targets []string) bool {
 // pingCyclePaced 全目标轮转平滑发包:
 // 每目标仍保持原 interval/count(测量精度不变), 但把「同一时刻对 N 个目标齐射」
 // 摊成 interval/N 的均匀节拍, 显著降低本机突发与对端 icmp_msgs 限速误判丢包。
+// 底层走单协程非阻塞发送 + 共享读协程回调，消除每包创建 goroutine 与 Timer 的 GC/调度压力。
 func pingCyclePaced(targets []string) []targetResult {
 	interval, count, timeout, size := probeParams()
 	n := len(targets)
 	ipaddrs := make([]*net.IPAddr, n)
-	rtts := make([][]float64, n)
 	for i, addr := range targets {
-		rtts[i] = make([]float64, count)
 		ip, err := net.ResolveIPAddr("ip", addr)
 		if err != nil {
-			for j := 0; j < count; j++ {
-				rtts[i][j] = -1
-			}
 			seelog.Debug("[func:pingCyclePaced] ", addr, " unable to resolve")
 			continue
 		}
@@ -123,33 +123,7 @@ func pingCyclePaced(targets []string) []targetResult {
 	}
 	to := time.Duration(timeout) * time.Millisecond
 
-	// 绝对时间轴节拍: 避免 time.Sleep 累计误差把整轮拖过周期上限。
-	var pwg sync.WaitGroup
-	start := time.Now()
-	k := 0
-	for pi := 0; pi < count; pi++ {
-		for ti := 0; ti < n; ti++ {
-			if wait := time.Until(start.Add(time.Duration(k) * slot)); wait > 0 {
-				time.Sleep(wait)
-			}
-			k++
-			ip := ipaddrs[ti]
-			if ip == nil {
-				continue
-			}
-			pwg.Add(1)
-			go func(ti, pi int, ip *net.IPAddr) {
-				defer pwg.Done()
-				delay, err := nettools.RunPingFrom(ip, to, size, "")
-				if err == nil {
-					rtts[ti][pi] = delay
-				} else {
-					rtts[ti][pi] = -1
-				}
-			}(ti, pi, ip)
-		}
-	}
-	pwg.Wait()
+	rtts := nettools.RunPingBatchPaced(ipaddrs, count, slot, to, size)
 
 	batch := make([]targetResult, 0, n)
 	for i, addr := range targets {
@@ -184,10 +158,12 @@ func pingCycleParallel(targets []string) []targetResult {
 
 // probeParams 探测引擎参数(毫秒级); count 为当前10秒周期的发包数
 func probeParams() (interval, count, timeout, size int) {
+	g.CfgLock.RLock()
 	interval = g.Cfg.Base["Pinginterval"]
 	perMin := g.Cfg.Base["Pingcount"]
 	timeout = g.Cfg.Base["Pingtimeout"]
 	size = g.Cfg.Base["Pingsize"]
+	g.CfgLock.RUnlock()
 	if interval < 10 {
 		interval = 3000
 	}
@@ -206,7 +182,8 @@ func probeParams() (interval, count, timeout, size int) {
 
 // linkRule 该目标在本节点监测规则中的条目
 func linkRule(addr string) map[string]string {
-	for _, t := range g.SelfCfg.Topology {
+	self := g.SnapshotSelfCfg()
+	for _, t := range self.Topology {
 		if t["Addr"] == addr {
 			return t
 		}
@@ -217,7 +194,7 @@ func linkRule(addr string) map[string]string {
 // probeParamsFor 链路级探测参数: 在全局默认基础上应用该链路的覆盖值
 func probeParamsFor(addr string) (interval, count, timeout, size int, srcip string) {
 	interval, count, timeout, size = probeParams()
-	perMin := g.Cfg.Base["Pingcount"]
+	perMin := g.GetBaseInt("Pingcount")
 	t := linkRule(addr)
 	if t == nil {
 		return
