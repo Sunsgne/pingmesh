@@ -146,6 +146,7 @@ func StartHttp() {
 	configToolsRoutes()
 	configClusterRoutes()
 	configHealthRoutes()
+	configMetricsRoutes()
 	configIndexRoutes()
 	s := g.FlagListen
 	if s == "" {

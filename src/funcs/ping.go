@@ -53,12 +53,29 @@ func Ping() {
 		batch = pingCycleParallel(targets)
 	}
 	PingStorageBatch(batch, start)
+	publishProbeSnapshot(batch, time.Since(start))
 	go StartAlert()
 }
 
 type targetResult struct {
 	Addr string
 	Stat g.PingSt
+}
+
+// publishProbeSnapshot 把最近一轮探测结果写入自观测快照, 供 /metrics 读取。
+func publishProbeSnapshot(batch []targetResult, cycle time.Duration) {
+	results := make([]g.ProbeResult, 0, len(batch))
+	for _, r := range batch {
+		results = append(results, g.ProbeResult{Target: r.Addr, St: r.Stat})
+	}
+	_, engineOn := nettools.EngineAvailable()
+	g.SetProbeSnapshot(g.ProbeSnapshot{
+		At:           time.Now(),
+		CycleSeconds: cycle.Seconds(),
+		Targets:      len(batch),
+		EngineActive: engineOn,
+		Results:      results,
+	})
 }
 
 // lossPercent 真实丢包率(保留两位小数), 避免 int 截断把 0.4%~0.9% 记成 0
