@@ -61,8 +61,11 @@ start_node() {
     local standbys="127.0.0.1:${PORT},127.0.0.2:${PORT}"
     args+=(-join "http://127.0.0.1:${PORT}" -token "${TOKEN}" -masters "${standbys}")
   fi
-  if [ -n "${TESTBED_ENGINE:-}" ]; then
-    sudo nohup env "PINGMESH_PROBE_ENGINE=${TESTBED_ENGINE}" "${BIN}" "${args[@]}" >"${dir}/node.out" 2>&1 &
+  local envs=()
+  [ -n "${TESTBED_ENGINE:-}" ] && envs+=("PINGMESH_PROBE_ENGINE=${TESTBED_ENGINE}")
+  [ -n "${TESTBED_ELECTION_MODE:-}" ] && envs+=("PINGMESH_ELECTION_MODE=${TESTBED_ELECTION_MODE}")
+  if [ "${#envs[@]}" -gt 0 ]; then
+    sudo nohup env "${envs[@]}" "${BIN}" "${args[@]}" >"${dir}/node.out" 2>&1 &
   else
     sudo nohup "${BIN}" "${args[@]}" >"${dir}/node.out" 2>&1 &
   fi
@@ -214,12 +217,80 @@ cmd_down_quiet() {
 
 cmd_down() { cmd_down_quiet; c_grn "[down] 已停止并清理"; }
 
+# 5 节点实进程去脑裂演练:
+#   1) 全联通 5 节点(quorum=3) → 唯一主节点 N1(term=1, acks=5)
+#   2) 杀 N1 → 多数派 {N2..N5}(4/5 ≥ 3) 在 ~20s 内选出唯一新主 N2(term≥2)
+#   3) 再杀 N3, N4 → 仅剩少数派 {N2, N5}(2/5 < 3) → N2 必须自动退位(0 个主, 杜绝脑裂)
+#   4) 恢复 N3 → 回到多数派 {N2, N3, N5}(3/5 ≥ 3) → 自动恢复唯一主节点
+cmd_quorum_test() {
+  cmd_up 5
+  c_ylw "[quorum-test] 1) 等待 5 节点首次 Quorum 选主..."
+  sleep 10
+  cmd_status
+  local masters=0
+  for i in 1 2 3 4 5; do
+    m=$(curl -s "http://$(node_ip "$i"):${PORT}/metrics")
+    am=$(echo "$m" | awk '/^pingmesh_acting_master /{print $2}')
+    tm=$(echo "$m" | awk '/^pingmesh_election_term /{print $2}')
+    qs=$(echo "$m" | awk '/^pingmesh_election_quorum_size /{print $2}')
+    ak=$(echo "$m" | awk '/^pingmesh_election_quorum_acks /{print $2}')
+    echo "  N${i}: acting=${am} term=${tm} quorum=${qs} acks=${ak}"
+    [ "$am" = "1" ] && masters=$((masters+1))
+  done
+  [ "$masters" -eq 1 ] || { c_red "[FAIL] 全联通应有且仅有 1 个主, 实际=${masters}"; return 1; }
+  c_grn "[PASS] 1) 全联通 5 节点唯一主节点(quorum=3)"
+
+  c_ylw "[quorum-test] 2) 杀掉 N1, 验证多数派(4/5 ≥ 3)接管..."
+  sudo pkill -9 -f "${RUN_DIR}/n1 -p" 2>/dev/null || true
+  local newm=""
+  for _ in $(seq 1 40); do
+    newm="$(current_master || true)"
+    [ -n "$newm" ] && [ "$newm" != "1" ] && break
+    sleep 1
+  done
+  [ -n "$newm" ] && [ "$newm" != "1" ] || { c_red "[FAIL] 多数派未在 40s 内接管"; cmd_status; return 1; }
+  c_grn "[PASS] 2) 多数派(4/5)选出唯一新主 N${newm}"
+
+  c_ylw "[quorum-test] 3) 再杀 N3、N4, 制造少数派存活(2/5 < quorum=3), 验证主节点主动退位..."
+  sudo pkill -9 -f "${RUN_DIR}/n3 -p" 2>/dev/null || true
+  sudo pkill -9 -f "${RUN_DIR}/n4 -p" 2>/dev/null || true
+  local stepped=0
+  for _ in $(seq 1 30); do
+    local cm; cm="$(current_master || true)"
+    if [ -z "$cm" ]; then stepped=1; break; fi
+    sleep 1
+  done
+  [ "$stepped" -eq 1 ] || { c_red "[FAIL] 少数派(2/5)主节点未退位(存在脑裂风险)!"; cmd_status; return 1; }
+  c_grn "[PASS] 3) 少数派(2/5 < 3)主节点已自动退位, 全集群 0 主(严格防脑裂)"
+
+  c_ylw "[quorum-test] 4) 重启 N3 恢复多数派(3/5 ≥ 3), 验证自动恢复唯一主节点..."
+  local ip3 dir3
+  ip3="$(node_ip 3)"; dir3="${RUN_DIR}/n3"
+  sudo nohup "${BIN}" -w "${dir3}" -p "${PORT}" -l "${ip3}:${PORT}" -addr "${ip3}" -name "N3" -webui >"${dir3}/node.out" 2>&1 &
+  wait_health "$ip3" 20
+  local rec=""
+  for _ in $(seq 1 40); do
+    rec="$(current_master || true)"
+    [ -n "$rec" ] && break
+    sleep 1
+  done
+  [ -n "$rec" ] || { c_red "[FAIL] 多数派恢复后未重新选主"; cmd_status; return 1; }
+  local cnt=0
+  for i in 2 3 5; do
+    [ "$(curl -s "http://$(node_ip "$i"):${PORT}/metrics" | awk '/^pingmesh_acting_master /{print $2}')" = "1" ] && cnt=$((cnt+1))
+  done
+  [ "$cnt" -eq 1 ] || { c_red "[FAIL] 恢复后主节点数=${cnt} != 1"; return 1; }
+  c_grn "[PASS] 4) 多数派恢复(3/5 ≥ 3), 选出唯一主节点 N${rec}"
+  cmd_status
+}
+
 case "${1:-}" in
-  up)       shift; cmd_up "${1:-4}" ;;
-  status)   cmd_status ;;
-  matrix)   cmd_matrix ;;
-  failover) cmd_failover ;;
-  logs)     shift; cmd_logs "${1:-}" ;;
-  down)     cmd_down ;;
-  *) echo "用法: $0 {up [N]|status|matrix|failover|logs <i>|down}"; exit 1 ;;
+  up)          shift; cmd_up "${1:-4}" ;;
+  status)      cmd_status ;;
+  matrix)      cmd_matrix ;;
+  failover)    cmd_failover ;;
+  quorum-test) cmd_quorum_test ;;
+  logs)        shift; cmd_logs "${1:-}" ;;
+  down)        cmd_down ;;
+  *) echo "用法: $0 {up [N]|status|matrix|failover|quorum-test|logs <i>|down}"; exit 1 ;;
 esac
