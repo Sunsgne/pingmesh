@@ -131,6 +131,11 @@ func recoverNotify(what string) {
 }
 
 func dispatchAlert(m alertMsg, l g.AlertLog, kind string) {
+	// 告警总开关关闭时全局暂停对外通知(事件仍照常检测落库, 单通道配置保持不变)
+	if !g.AlertEnabled() {
+		seelog.Infof("[func:dispatchAlert] global alert switch is OFF, suppressed %s: %s %s", kind, m.Title, m.Link)
+		return
+	}
 	// 并发派发前先在 CfgLock 下快照所需配置, 避免与配置热加载(替换 Cfg)并发读 map/slice 竞争
 	g.CfgLock.RLock()
 	alert := make(map[string]string, len(g.Cfg.Alert))

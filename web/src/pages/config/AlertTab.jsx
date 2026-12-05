@@ -117,8 +117,28 @@ export default function AlertTab({ cfg, form, setF, toast, confirm, onChanged })
     toast('已从工作副本删除，记得点击「保存配置」', 'ok');
   };
 
+  const masterOn = form.alertenabled !== false;
   return (
     <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: '380px 1fr', alignItems: 'start', '@media (max-width:900px)': { gridTemplateColumns: '1fr' } }}>
+      <Box sx={{
+        gridColumn: '1 / -1', p: '14px 16px', borderRadius: 2.5,
+        border: `1px solid ${masterOn ? '#bbf7d0' : '#fecaca'}`,
+        bgcolor: masterOn ? '#f0fdf4' : '#fef2f2',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap',
+      }}>
+        <Box sx={{ minWidth: 0, flex: '1 1 260px' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+            <Typography sx={{ fontSize: 14.5, fontWeight: 700, color: palette.text }}>告警通知总开关</Typography>
+            <Badge tone={masterOn ? 'green' : 'red'} dot>{masterOn ? '已开启' : '已暂停'}</Badge>
+          </Box>
+          <Typography sx={{ fontSize: 12.5, color: palette.text2, mt: 0.5 }}>
+            {masterOn
+              ? '当前正常向下方已启用的邮件与告警通道推送故障与恢复通知；也可在「报警记录」页一键暂停或恢复。'
+              : '全局通知已暂停：故障检测与报警记录照常留痕，下方所有邮件和通道均不对外推送（单通道开关保持不变，仍可点击「测试」验证通道）。'}
+          </Typography>
+        </Box>
+        <SwBlock mt={0} checked={masterOn} onChange={(v) => setF('alertenabled', v)} label={masterOn ? '总开关：开' : '总开关：关'} />
+      </Box>
       <Box sx={{ minWidth: 0 }}>
         <Typography component="h3" sx={{ fontSize: 14.5, fontWeight: 600, mb: '14px' }}>邮件通知 (SMTP)</Typography>
         <Field label="邮件服务商（一键填充服务器配置）" hint={presetHint ? '💡 ' + presetHint : ''}>

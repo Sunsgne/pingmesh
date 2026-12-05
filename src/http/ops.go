@@ -6,6 +6,7 @@ import (
 	"net"
 	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"time"
 
@@ -204,6 +205,61 @@ func configOpsRoutes() {
 		default:
 			renderOk(w, map[string]interface{}{"mutes": funcs.ListGlobalMutes()})
 		}
+	})
+
+	// 告警总开关: GET 查询当前状态; POST(管理员)一键开启/暂停全局告警通知并实时同步全网节点
+	http.HandleFunc("/api/alert/switch.json", func(w http.ResponseWriter, r *http.Request) {
+		if r.Method == http.MethodGet {
+			if !AuthData(r) {
+				deny(w)
+				return
+			}
+			renderOk(w, map[string]interface{}{"enabled": g.AlertEnabled()})
+			return
+		}
+		if r.Method != http.MethodPost {
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+			return
+		}
+		if !AuthAdmin(r) {
+			deny(w)
+			return
+		}
+		r.ParseForm()
+		raw := strings.ToLower(strings.TrimSpace(r.FormValue("enabled")))
+		var enable bool
+		switch raw {
+		case "1", "true", "on":
+			enable = true
+		case "0", "false", "off":
+			enable = false
+		default:
+			renderErr(w, "参数错误: enabled 必须为 1/0 或 true/false")
+			return
+		}
+		g.CfgLock.Lock()
+		if g.Cfg.Base == nil {
+			g.Cfg.Base = map[string]int{}
+		}
+		if enable {
+			g.Cfg.Base["Alertenabled"] = 1
+		} else {
+			g.Cfg.Base["Alertenabled"] = -1
+		}
+		g.BumpEpochInPlace(&g.Cfg)
+		g.CfgLock.Unlock()
+		if err := g.SaveConfig(); err != nil {
+			renderErr(w, "保存配置失败: "+err.Error())
+			return
+		}
+		by := actorName(r)
+		seelog.Infof("[func:/api/alert/switch.json] global alert switch -> %v by %s", enable, by)
+		go funcs.BroadcastSyncNow()
+		msg := "告警总开关已开启，正在同步至全网节点"
+		if !enable {
+			msg = "告警总开关已关闭（所有对外通知已暂停），正在同步至全网节点"
+		}
+		renderOk(w, map[string]interface{}{"enabled": enable, "info": msg})
 	})
 
 	// 告警判定诊断: 解释某条链路当前为什么告警/不告警
