@@ -160,12 +160,13 @@ impl Socket {
             iov_base: buf.as_mut_ptr() as *mut c_void,
             iov_len: buf.len(),
         };
-        let mut ctrl = [0u8; 128];
+        // 8 字节对齐控制缓冲 + read_unaligned 避免对非对齐指针解引用的 UB
+        let mut ctrl = [0u64; 16];
         let mut msg: libc::msghdr = unsafe { mem::zeroed() };
         msg.msg_iov = &mut iov;
         msg.msg_iovlen = 1 as _;
         msg.msg_control = ctrl.as_mut_ptr() as *mut c_void;
-        msg.msg_controllen = ctrl.len() as _;
+        msg.msg_controllen = mem::size_of_val(&ctrl) as _;
         let n = unsafe { libc::recvmsg(self.fd, &mut msg, 0) };
         if n <= 0 {
             return None;
@@ -178,7 +179,7 @@ impl Socket {
                     && (*cmsg).cmsg_type == libc::SCM_TIMESTAMPNS
                 {
                     let data = libc::CMSG_DATA(cmsg) as *const libc::timespec;
-                    let ts = *data;
+                    let ts = std::ptr::read_unaligned(data);
                     stamp = (ts.tv_sec as u64) * 1_000_000_000 + (ts.tv_nsec as u64);
                     break;
                 }
@@ -201,7 +202,7 @@ fn parse_reply(buf: &[u8], want_id: u16, n: usize, count: usize) -> Option<(usiz
         return None;
     }
     let ihl = ((buf[0] & 0x0f) as usize) * 4;
-    if buf.len() < ihl + 8 + MIN_PAYLOAD {
+    if ihl < 20 || buf.len() < ihl + 8 + MIN_PAYLOAD {
         return None;
     }
     let icmp = &buf[ihl..];
@@ -256,7 +257,7 @@ fn run(job: &Job) -> Output {
             if let Some((ti, pi, tx_ns)) = parse_reply(&rbuf[..len], id, n, count) {
                 if rx_ns >= tx_ns {
                     let ms = (rx_ns - tx_ns) as f64 / 1_000_000.0;
-                    if ms * 1_000_000.0 <= timeout_ns as f64 {
+                    if ms * 1_000_000.0 <= timeout_ns as f64 && rtts[ti][pi] < 0.0 {
                         rtts[ti][pi] = ms;
                     }
                 }
@@ -410,9 +411,12 @@ mod tests {
         bad_magic[8 + 12] ^= 0xff;
         assert_eq!(parse_reply(&wrap_ipv4(&bad_magic, 5), 0x1111, 4, 4), None);
 
-        // 截断包
+        // 截断包与非法 IHL (<20 字节)
         assert_eq!(parse_reply(&[0u8; 10], 0x1111, 4, 4), None);
         assert_eq!(parse_reply(&wrap_ipv4(&rep[..12], 5), 0x1111, 4, 4), None);
+        let mut zero_ihl = wrap_ipv4(&rep, 5);
+        zero_ihl[0] = 0x40; // ihl=0
+        assert_eq!(parse_reply(&zero_ihl, 0x1111, 4, 4), None);
     }
 
     #[test]

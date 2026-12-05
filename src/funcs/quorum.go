@@ -192,9 +192,51 @@ func QuorumTick() {
 		}
 	}
 
-	// 发起法定多数选主
+	// 先行 Pre-Vote(Raft §9.6): 在不递增持久化 Term 的前提下探测是否能拿到法定多数,
+	// 防止被隔离的少数派候选无限抬高 Term 并在分区恢复后迫使健康领导者退位。
+	nextTerm := st.Term + 1
+	preVotes, preLegacy404, preHigherTerm, preLeader := requestVotes(others, nextTerm, selfEp, g.LocalVersion().Epoch, true)
+	if preHigherTerm > st.Term {
+		g.StepDownQuorum(preHigherTerm, preLeader)
+		g.SetElectionMeta("quorum", quorum, preVotes)
+		return
+	}
+	if preLeader != "" && preVotes < quorum {
+		g.SetStartupGrace(quorumTickInterval)
+		g.SetElectionMeta("quorum", quorum, preVotes)
+		return
+	}
+	if preVotes < quorum {
+		// 滚动升级过渡兼容: 可达旧版 404 节点合计达到法定多数时继续走旧兼容分支
+		if preLegacy404 > 0 && preVotes+preLegacy404 >= quorum {
+			higherAlive := false
+			for i := 0; i < prio; i++ {
+				if _, ok := probeClusterInfo(candidates[i], 2*time.Second); ok {
+					higherAlive = true
+					break
+				}
+			}
+			if !higherAlive {
+				newTerm := g.BeginElectionTerm(selfEp)
+				if g.BecomeQuorumLeader(newTerm, selfEp, quorumLeaseDur, quorum, preVotes+preLegacy404) {
+					g.SetElectionMeta("legacy", quorum, preVotes+preLegacy404)
+					seelog.Infof("[quorum] elected acting master in rolling-upgrade mode for term %d (votes=%d legacy=%d quorum=%d)",
+						newTerm, preVotes, preLegacy404, quorum)
+				}
+			}
+			return
+		}
+		// 少数派分区: Pre-Vote 失败即停止, 绝不递增 Term!
+		g.SetElectionMeta("quorum", quorum, preVotes)
+		g.SetActingMaster(false)
+		seelog.Debugf("[quorum] pre-vote did not reach quorum for term %d (votes=%d/%d < %d), staying follower without bumping term",
+			nextTerm, preVotes, len(voters), quorum)
+		return
+	}
+
+	// Pre-Vote 达到法定多数 → 正式递增 Term 发起法定多数选主
 	newTerm := g.BeginElectionTerm(selfEp)
-	votes, legacy404, higherTerm, activeLeader := requestVotes(others, newTerm, selfEp, g.LocalVersion().Epoch)
+	votes, legacy404, higherTerm, activeLeader := requestVotes(others, newTerm, selfEp, g.LocalVersion().Epoch, false)
 	if higherTerm > newTerm {
 		g.StepDownQuorum(higherTerm, activeLeader)
 		g.SetElectionMeta("quorum", quorum, votes)
@@ -277,12 +319,13 @@ func broadcastHeartbeat(others []string, term uint64, leader string, epoch int64
 	return
 }
 
-func requestVotes(others []string, term uint64, candidate string, epoch int64) (votes, legacy404 int, higherTerm uint64, activeLeader string) {
+func requestVotes(others []string, term uint64, candidate string, epoch int64, preVote bool) (votes, legacy404 int, higherTerm uint64, activeLeader string) {
 	votes = 1 // 投给自己
 	req := g.VoteRequest{
 		Term:      term,
 		Candidate: candidate,
 		Epoch:     epoch,
+		PreVote:   preVote,
 	}
 	var mu sync.Mutex
 	var wg sync.WaitGroup

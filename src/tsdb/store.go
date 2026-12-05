@@ -313,9 +313,11 @@ func (s *Store) flushLocked() error {
 			dk := dayKey(pt.Ts)
 			byDay[dk] = append(byDay[dk], pt)
 		}
+		targetOK := true
 		for dk, pts := range byDay {
 			dayDir := filepath.Join(s.dir, dk)
 			if err := os.MkdirAll(dayDir, 0755); err != nil {
+				targetOK = false
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -323,6 +325,7 @@ func (s *Store) flushLocked() error {
 			}
 			frame, _, err := encodeChunk(pts)
 			if err != nil {
+				targetOK = false
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -331,6 +334,7 @@ func (s *Store) flushLocked() error {
 			fp := filepath.Join(dayDir, targetFileName(target))
 			f, err := os.OpenFile(fp, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 			if err != nil {
+				targetOK = false
 				if firstErr == nil {
 					firstErr = err
 				}
@@ -338,20 +342,28 @@ func (s *Store) flushLocked() error {
 			}
 			_, werr := f.Write(frame)
 			cerr := f.Close()
-			if werr != nil && firstErr == nil {
-				firstErr = werr
-			} else if cerr != nil && firstErr == nil {
-				firstErr = cerr
+			if werr != nil || cerr != nil {
+				targetOK = false
+				if werr != nil && firstErr == nil {
+					firstErr = werr
+				} else if cerr != nil && firstErr == nil {
+					firstErr = cerr
+				}
 			}
 		}
-		delete(s.head, target)
+		if targetOK {
+			delete(s.head, target)
+		}
 	}
 	if firstErr == nil && s.walFile != nil {
 		_ = s.walFile.Close()
+		s.walFile = nil
 		_ = os.Truncate(filepath.Join(s.dir, "wal.log"), 0)
 		f, err := os.OpenFile(filepath.Join(s.dir, "wal.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
 		if err == nil {
 			s.walFile = f
+		} else {
+			firstErr = err
 		}
 	}
 	return firstErr
@@ -389,8 +401,10 @@ func dayKeysInRange(startTs, endTs int64) []string {
 }
 
 // Query 查询指定目标在 [startTs, endTs] 内的原始样本(已按时间排序去重)。
+// 全程持有 RLock 防止与 Flush 并发时遗漏刚刷盘的 Head 样本或读到半写块帧。
 func (s *Store) Query(target string, startTs, endTs int64) ([]Sample, error) {
 	atomic.AddUint64(&s.reads, 1)
+	s.mu.RLock()
 	var out []Sample
 	fname := targetFileName(target)
 	for _, dk := range dayKeysInRange(startTs, endTs) {
@@ -401,8 +415,6 @@ func (s *Store) Query(target string, startTs, endTs int64) ([]Sample, error) {
 		}
 		out = append(out, pts...)
 	}
-
-	s.mu.RLock()
 	for _, pt := range s.head[target] {
 		if pt.Ts >= startTs && pt.Ts <= endTs {
 			out = append(out, pt)
@@ -501,6 +513,10 @@ func (s *Store) QueryAgg(target string, startTs, endTs, stepSec int64) ([]AggBuc
 		a.NJit++
 	}
 
+	// 全程持有 RLock 防止与 Flush 并发导致漏读或读到半写块帧
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+
 	fname := targetFileName(target)
 	for _, dk := range dayKeysInRange(startTs, endTs) {
 		data, err := os.ReadFile(filepath.Join(s.dir, dk, fname))
@@ -558,21 +574,21 @@ func (s *Store) QueryAgg(target string, startTs, endTs, stepSec int64) ([]AggBuc
 		}
 	}
 
-	s.mu.RLock()
 	for _, pt := range s.head[target] {
 		addSample(pt)
 	}
-	s.mu.RUnlock()
 
 	return aggs, totalPts, nil
 }
 
-// Prune O(1) 删除超过 keepDays 天的日期目录(无锁表、无碎片)。
+// Prune O(1) 删除超过 keepDays 天的日期目录(无锁表、无碎片), 并同步推进 liveFrom 避免误判覆盖。
 func (s *Store) Prune(keepDays int) (removedDirs int, err error) {
 	if keepDays <= 0 {
 		return 0, nil
 	}
-	cut := time.Now().In(time.Local).AddDate(0, 0, -keepDays).Format("20060102")
+	nowLocal := time.Now().In(time.Local)
+	cutDay := time.Date(nowLocal.Year(), nowLocal.Month(), nowLocal.Day(), 0, 0, 0, 0, time.Local).AddDate(0, 0, -keepDays)
+	cut := cutDay.Format("20060102")
 	entries, err := os.ReadDir(s.dir)
 	if err != nil {
 		return 0, err
@@ -589,6 +605,15 @@ func (s *Store) Prune(keepDays int) (removedDirs int, err error) {
 				removedDirs++
 			}
 		}
+	}
+	if removedDirs > 0 {
+		cutTs := cutDay.Unix()
+		s.mu.Lock()
+		if cutTs > s.liveFrom {
+			s.liveFrom = cutTs
+			_ = os.WriteFile(filepath.Join(s.dir, "live_from"), []byte(strconv.FormatInt(s.liveFrom, 10)), 0644)
+		}
+		s.mu.Unlock()
 	}
 	return removedDirs, nil
 }

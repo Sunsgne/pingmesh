@@ -45,10 +45,15 @@ func TestPublishProbeSnapshotAndOpenEventCount(t *testing.T) {
 	batch := []targetResult{
 		{Addr: "10.0.0.2", Stat: g.PingSt{AvgDelay: 5.5, SendPk: 10, RevcPk: 10}},
 	}
-	publishProbeSnapshot(batch, 1500*time.Millisecond)
+	publishProbeSnapshot(batch, 1500*time.Millisecond, true)
 	snap := g.GetProbeSnapshot()
-	if snap.Targets != 1 || len(snap.Results) != 1 || snap.Results[0].Target != "10.0.0.2" {
+	if snap.Targets != 1 || len(snap.Results) != 1 || snap.Results[0].Target != "10.0.0.2" || !snap.EngineActive {
 		t.Fatalf("snapshot mismatch: %+v", snap)
+	}
+	// 回退到 Go 探测器时 EngineActive 必须准确反映为 false
+	publishProbeSnapshot(batch, 1500*time.Millisecond, false)
+	if g.GetProbeSnapshot().EngineActive {
+		t.Fatal("EngineActive should be false when cycle fell back to Go")
 	}
 	if math.Abs(snap.CycleSeconds-1.5) > 1e-6 {
 		t.Fatalf("CycleSeconds = %v, want 1.5", snap.CycleSeconds)

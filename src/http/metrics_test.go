@@ -52,6 +52,13 @@ func TestWriteMetricsFormatAndContent(t *testing.T) {
 					Jitter: 0.4, LossPk: 2.5, SendPk: 120, RevcPk: 117,
 				},
 			},
+			{
+				Target: "10.100.1.5",
+				St: g.PingSt{
+					AvgDelay: 0, MinDelay: -1, MaxDelay: 0,
+					Jitter: 0, LossPk: 100, SendPk: 120, RevcPk: 0,
+				},
+			},
 		},
 	})
 
@@ -69,6 +76,7 @@ func TestWriteMetricsFormatAndContent(t *testing.T) {
 		"pingmesh_probe_engine_active 1",
 		"pingmesh_probe_targets 1",
 		`pingmesh_probe_delay_ms{target="10.100.1.9",name="TYO"} 68.5`,
+		`pingmesh_probe_min_delay_ms{target="10.100.1.5",name="EXT"} 0`,
 		`pingmesh_probe_loss_ratio{target="10.100.1.9",name="TYO"} 0.025`,
 		`pingmesh_probe_sent_packets{target="10.100.1.9",name="TYO"} 120`,
 		`pingmesh_probe_recv_packets{target="10.100.1.9",name="TYO"} 117`,
@@ -81,7 +89,9 @@ func TestWriteMetricsFormatAndContent(t *testing.T) {
 		}
 	}
 
-	// 验证所有非注释行都具备 "<metric> <value>" 两段结构
+	// 验证 Prometheus 文本规范: 所有样本行格式合法, 且同一指标族必须连续输出(不可交错)
+	seenClosed := map[string]bool{}
+	curFamily := ""
 	for _, line := range strings.Split(strings.TrimSpace(out), "\n") {
 		if strings.HasPrefix(line, "#") || line == "" {
 			continue
@@ -89,6 +99,20 @@ func TestWriteMetricsFormatAndContent(t *testing.T) {
 		idx := strings.LastIndex(line, " ")
 		if idx <= 0 || idx == len(line)-1 {
 			t.Errorf("malformed metric line: %q", line)
+			continue
+		}
+		metricName := line[:idx]
+		if bi := strings.IndexByte(metricName, '{'); bi >= 0 {
+			metricName = metricName[:bi]
+		}
+		if metricName != curFamily {
+			if seenClosed[metricName] {
+				t.Errorf("non-contiguous interleaved metric family %q (violates Prometheus exposition format)", metricName)
+			}
+			if curFamily != "" {
+				seenClosed[curFamily] = true
+			}
+			curFamily = metricName
 		}
 	}
 }

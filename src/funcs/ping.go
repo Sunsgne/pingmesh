@@ -48,13 +48,14 @@ func Ping() {
 	}
 
 	var batch []targetResult
+	usedRust := false
 	if canPaceUniform(targets) {
-		batch = pingCyclePaced(targets)
+		batch, usedRust = pingCyclePaced(targets)
 	} else {
 		batch = pingCycleParallel(targets)
 	}
 	PingStorageBatch(batch, start)
-	publishProbeSnapshot(batch, time.Since(start))
+	publishProbeSnapshot(batch, time.Since(start), usedRust)
 	go StartAlert()
 }
 
@@ -64,17 +65,17 @@ type targetResult struct {
 }
 
 // publishProbeSnapshot 把最近一轮探测结果写入自观测快照, 供 /metrics 读取。
-func publishProbeSnapshot(batch []targetResult, cycle time.Duration) {
+// engineActive 反映本轮实际是否使用了外置 Rust 引擎(而非仅检查二进制文件存在)。
+func publishProbeSnapshot(batch []targetResult, cycle time.Duration, engineActive bool) {
 	results := make([]g.ProbeResult, 0, len(batch))
 	for _, r := range batch {
 		results = append(results, g.ProbeResult{Target: r.Addr, St: r.Stat})
 	}
-	_, engineOn := nettools.EngineAvailable()
 	g.SetProbeSnapshot(g.ProbeSnapshot{
 		At:           time.Now(),
 		CycleSeconds: cycle.Seconds(),
 		Targets:      len(batch),
-		EngineActive: engineOn,
+		EngineActive: engineActive,
 		Results:      results,
 	})
 }
@@ -125,7 +126,7 @@ func canPaceUniform(targets []string) bool {
 // 每目标仍保持原 interval/count(测量精度不变), 但把「同一时刻对 N 个目标齐射」
 // 摊成 interval/N 的均匀节拍, 显著降低本机突发与对端 icmp_msgs 限速误判丢包。
 // 底层走单协程非阻塞发送 + 共享读协程回调，消除每包创建 goroutine 与 Timer 的 GC/调度压力。
-func pingCyclePaced(targets []string) []targetResult {
+func pingCyclePaced(targets []string) ([]targetResult, bool) {
 	interval, count, timeout, size := probeParams()
 	n := len(targets)
 	ipaddrs := make([]*net.IPAddr, n)
@@ -162,7 +163,7 @@ func pingCyclePaced(targets []string) []targetResult {
 		batch = append(batch, targetResult{Addr: addr, Stat: finalizePingStat(rtts[i])})
 	}
 	seelog.Debug("[func:pingCyclePaced] paced ", n, " targets x ", count, " pkts, slot=", slot, " engine=", engine)
-	return batch
+	return batch, engine == "rust"
 }
 
 // pingCycleParallel 链路级参数不一致时的回退: 每目标独立探测, 但仍做目标间相位错开

@@ -106,28 +106,39 @@ func writeMetrics(b *strings.Builder) {
 	}
 	mGauge(b, "pingmesh_probe_snapshot_age_seconds", age)
 
-	// 每目标指标
+	// 每目标指标: 严格按 Prometheus 文本规范将同一指标族的 HELP/TYPE 与样本连续输出(避免交错导致严格抓取器拒收)
 	names := map[string]string{}
 	for _, m := range net {
 		names[m.Addr] = m.Name
 	}
-	mHelp(b, "pingmesh_probe_delay_ms", "每目标平均时延(ms)", "gauge")
-	mHelp(b, "pingmesh_probe_min_delay_ms", "每目标最小时延(ms)", "gauge")
-	mHelp(b, "pingmesh_probe_max_delay_ms", "每目标最大时延(ms)", "gauge")
-	mHelp(b, "pingmesh_probe_jitter_ms", "每目标抖动(ms)", "gauge")
-	mHelp(b, "pingmesh_probe_loss_ratio", "每目标丢包率(0..1)", "gauge")
-	mHelp(b, "pingmesh_probe_sent_packets", "每目标本轮发包数", "gauge")
-	mHelp(b, "pingmesh_probe_recv_packets", "每目标本轮收包数", "gauge")
-	for _, res := range snap.Results {
-		tags := `{target="` + lbl(res.Target) + `",name="` + lbl(names[res.Target]) + `"}`
-		b.WriteString("pingmesh_probe_delay_ms" + tags + " " + strconv.FormatFloat(res.St.AvgDelay, 'f', -1, 64) + "\n")
-		b.WriteString("pingmesh_probe_min_delay_ms" + tags + " " + strconv.FormatFloat(res.St.MinDelay, 'f', -1, 64) + "\n")
-		b.WriteString("pingmesh_probe_max_delay_ms" + tags + " " + strconv.FormatFloat(res.St.MaxDelay, 'f', -1, 64) + "\n")
-		b.WriteString("pingmesh_probe_jitter_ms" + tags + " " + strconv.FormatFloat(res.St.Jitter, 'f', -1, 64) + "\n")
-		b.WriteString("pingmesh_probe_loss_ratio" + tags + " " + strconv.FormatFloat(res.St.LossPk/100.0, 'f', -1, 64) + "\n")
-		b.WriteString("pingmesh_probe_sent_packets" + tags + " " + strconv.Itoa(res.St.SendPk) + "\n")
-		b.WriteString("pingmesh_probe_recv_packets" + tags + " " + strconv.Itoa(res.St.RevcPk) + "\n")
+	targetTags := make([]string, len(snap.Results))
+	for i, res := range snap.Results {
+		targetTags[i] = `{target="` + lbl(res.Target) + `",name="` + lbl(names[res.Target]) + `"}`
 	}
+	emitTargetFloat := func(name, help string, get func(g.ProbeResult) float64) {
+		mHelp(b, name, help, "gauge")
+		for i, res := range snap.Results {
+			b.WriteString(name + targetTags[i] + " " + strconv.FormatFloat(get(res), 'f', -1, 64) + "\n")
+		}
+	}
+	emitTargetInt := func(name, help string, get func(g.ProbeResult) int) {
+		mHelp(b, name, help, "gauge")
+		for i, res := range snap.Results {
+			b.WriteString(name + targetTags[i] + " " + strconv.Itoa(get(res)) + "\n")
+		}
+	}
+	emitTargetFloat("pingmesh_probe_delay_ms", "每目标平均时延(ms)", func(r g.ProbeResult) float64 { return r.St.AvgDelay })
+	emitTargetFloat("pingmesh_probe_min_delay_ms", "每目标最小时延(ms)", func(r g.ProbeResult) float64 {
+		if r.St.MinDelay < 0 {
+			return 0
+		}
+		return r.St.MinDelay
+	})
+	emitTargetFloat("pingmesh_probe_max_delay_ms", "每目标最大时延(ms)", func(r g.ProbeResult) float64 { return r.St.MaxDelay })
+	emitTargetFloat("pingmesh_probe_jitter_ms", "每目标抖动(ms)", func(r g.ProbeResult) float64 { return r.St.Jitter })
+	emitTargetFloat("pingmesh_probe_loss_ratio", "每目标丢包率(0..1)", func(r g.ProbeResult) float64 { return r.St.LossPk / 100.0 })
+	emitTargetInt("pingmesh_probe_sent_packets", "每目标本轮发包数", func(r g.ProbeResult) int { return r.St.SendPk })
+	emitTargetInt("pingmesh_probe_recv_packets", "每目标本轮收包数", func(r g.ProbeResult) int { return r.St.RevcPk })
 
 	// 告警
 	mHelp(b, "pingmesh_alert_open_events", "当前未恢复告警事件数", "gauge")
