@@ -1,10 +1,10 @@
 import { createContext, lazy, StrictMode, Suspense, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { Box, CssBaseline, ThemeProvider } from '@mui/material';
+import { Box, Button, CssBaseline, ThemeProvider } from '@mui/material';
 import { theme } from './theme';
 import { getJSON } from './api';
 import Shell from './components/Shell';
-import { FeedbackProvider, useConfirm, useToast } from './components/Feedback';
+import { FeedbackProvider, useConfirm } from './components/Feedback';
 import { Spinner } from './components/ui';
 
 const ROUTES = {
@@ -60,9 +60,9 @@ function useReleaseWatch() {
 
 function SpaApp({ initialId }) {
   useReleaseWatch();
-  const toast = useToast();
   const confirm = useConfirm();
   const [ctx, setCtx] = useState(null);
+  const [bootErr, setBootErr] = useState(null);
   const [pageId, setPageId] = useState(() => initialId || pageIdFromPath(window.location.pathname));
   const navGuardRef = useRef(null);
 
@@ -110,19 +110,25 @@ function SpaApp({ initialId }) {
     return () => window.removeEventListener('popstate', onPop);
   }, []);
 
-  useEffect(() => {
-    let user;
+  // 鉴权成功后拉配置: whoami 失败/未登录 → 跳登录; 配置拉取失败 → 展示可重试错误页,
+  // 不再因为 ctx 始终为 null 而无限转圈。
+  const loadCtx = useCallback(() => {
+    setBootErr(null);
     getJSON('/api/whoami.json')
       .then((res) => {
         if (!res || !res.user) throw new Error('no user');
-        user = res.user;
-        return getJSON('/api/config.json').then(
-          (config) => setCtx({ user, config }),
-          () => { toast('获取节点配置失败', 'err'); },
-        );
+        return res.user;
       })
+      .then((user) =>
+        getJSON('/api/config.json').then(
+          (config) => setCtx({ user, config }),
+          () => { setBootErr('获取节点配置失败，请检查节点状态后重试'); },
+        ),
+      )
       .catch(() => { window.location.href = '/login.html'; });
-  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  }, []);
+
+  useEffect(() => { loadCtx(); }, [loadCtx]);
 
   const route = ROUTES[pageId] || ROUTES.index;
   useEffect(() => {
@@ -130,6 +136,16 @@ function SpaApp({ initialId }) {
     document.title = `${route.title} - ${brand} PingMesh`;
   }, [route.title, ctx]);
 
+  if (bootErr) {
+    return (
+      <Box sx={{ height: '100vh', display: 'grid', placeItems: 'center', px: 2 }}>
+        <Box sx={{ textAlign: 'center' }}>
+          <Box sx={{ mb: 2, fontSize: 15, color: 'text.secondary' }}>{bootErr}</Box>
+          <Button variant="contained" onClick={loadCtx}>重试</Button>
+        </Box>
+      </Box>
+    );
+  }
   if (!ctx) {
     return <Box sx={{ height: '100vh', display: 'grid', placeItems: 'center' }}><Spinner size={28} /></Box>;
   }

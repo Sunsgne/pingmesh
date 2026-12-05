@@ -364,11 +364,11 @@ export default function Topology({ config: cfg }) {
                       </Box><br />
                       <Mono sx={{ fontSize: 11, color: palette.text3 }}>{addr}</Mono>
                     </td>
-                    <Box component="td" sx={{ textAlign: 'right' }}>
+                    <td style={{ textAlign: 'right' }}>
                       {s.st === 'pending' && <Spinner />}
                       {s.st === 'ok' && <Badge tone="green" dot>在线</Badge>}
                       {s.st === 'fail' && <Badge tone="red" dot>不可达</Badge>}
-                    </Box>
+                    </td>
                   </tr>
                 );
               })}

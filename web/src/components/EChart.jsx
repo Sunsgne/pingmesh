@@ -8,6 +8,7 @@ const EChart = forwardRef(function EChart({ option, height = 150, style, onEvent
   const events = useRef(onEvents);
   events.current = onEvents;
   const [ready, setReady] = useState(() => !!window.echarts);
+  const [failed, setFailed] = useState(false);
 
   useImperativeHandle(ref, () => ({ get instance() { return chart.current; } }), []);
 
@@ -22,6 +23,7 @@ const EChart = forwardRef(function EChart({ option, height = 150, style, onEvent
         setReady(true);
       } else if (++tries > 160) {
         clearInterval(timer);
+        setFailed(true); // 约 8 秒仍未就绪: 不再空白等待, 给出可见提示
       }
     }, 50);
     return () => { alive = false; clearInterval(timer); };
@@ -47,7 +49,18 @@ const EChart = forwardRef(function EChart({ option, height = 150, style, onEvent
     if (chart.current && !chart.current.isDisposed() && option) chart.current.setOption(option, notMerge);
   }, [option, notMerge]);
 
-  return <div ref={el} style={{ width: '100%', height, ...style }} />;
+  return (
+    <div ref={el} style={{ width: '100%', height, position: 'relative', ...style }}>
+      {failed && (
+        <div style={{
+          position: 'absolute', inset: 0, display: 'flex', alignItems: 'center', justifyContent: 'center',
+          fontSize: 12.5, color: '#991b1b', background: '#fff5f5', borderRadius: 8, textAlign: 'center', padding: 8,
+        }}>
+          图表组件加载失败，请刷新页面重试
+        </div>
+      )}
+    </div>
+  );
 });
 
 export default EChart;

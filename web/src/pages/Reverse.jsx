@@ -15,6 +15,7 @@ export default function Reverse({ config: rootCfg }) {
   const [target, setTarget] = useState(rootCfg.Addr);
   const [matrix, setMatrix] = useState(null);
   const [loading, setLoading] = useState(false);
+  const [err, setErr] = useState(false);
   const [badOnly, setBadOnly] = useState(false);
   const [sortBy, setSortBy] = useState('anomaly');
   const [chart, setChart] = useState(null);
@@ -26,8 +27,8 @@ export default function Reverse({ config: rootCfg }) {
     const url = '/api/mesh/matrix.json' + qs + (fresh ? (qs ? '&fresh=1' : '?fresh=1') : '');
     setLoading(true);
     getJSON(url, { timeout: 20000, signal: ctrl.signal })
-      .then((res) => { if (res && res.rows) setMatrix(res); })
-      .catch(() => {})
+      .then((res) => { if (res && res.rows) { setMatrix(res); setErr(false); } })
+      .catch((e) => { if (e && e.name !== 'AbortError') setErr(true); })
       .finally(() => setLoading(false));
     return () => ctrl.abort();
   }, [tw.mins, tw.custom, tw.range.start, tw.range.end]);
@@ -43,10 +44,13 @@ export default function Reverse({ config: rootCfg }) {
   }, [rootCfg.Base, tw.custom, tw.refresh]);
 
   const targetName = nodeName(rootCfg, target);
+  // 只保留真正监测该目标的探测节点: 目标在其 Ping 列表, 或其拓扑告警规则里有该目标。
+  // 原先对 Ping 缺省/为空的节点一律放行, 会混入根本不探测该目标的节点, 卡片拉到空数据。
   const rawSources = useMemo(() => nodes.filter((n) => {
     if (n.Addr === target) return false;
-    if (Array.isArray(n.Ping) && n.Ping.length > 0) return n.Ping.includes(target);
-    return true;
+    const pingsTarget = Array.isArray(n.Ping) && n.Ping.includes(target);
+    const topoTarget = Array.isArray(n.Topology) && n.Topology.some((t) => t && t.Addr === target);
+    return pingsTarget || topoTarget;
   }), [nodes, target]);
 
   // 入向汇总指标
@@ -188,6 +192,12 @@ export default function Reverse({ config: rootCfg }) {
             );
           })}
         </Box>
+        {err && !matrix && (
+          <EmptyState icon="⚠️">
+            <Box sx={{ mb: 1 }}>加载入向汇总失败，请稍后重试</Box>
+            <Button size="small" variant="outlined" onClick={() => loadMatrix(true)}>重试</Button>
+          </EmptyState>
+        )}
         {rawSources.length === 0 && <EmptyState icon="📥">没有其他探测节点在监测 {targetName}</EmptyState>}
         {rawSources.length > 0 && sources.length === 0 && <EmptyState icon="✅">各地探测节点到 {targetName} 均正常</EmptyState>}
       </Panel>

@@ -16,6 +16,7 @@ export default function Overview({ config: rootCfg }) {
   const [agent, setAgent] = useState(rootCfg.Addr);
   const [matrix, setMatrix] = useState(null);
   const [loading, setLoading] = useState(true);
+  const [err, setErr] = useState(false);
   const [badOnly, setBadOnly] = useState(false);
   const [sortBy, setSortBy] = useState('anomaly'); // 'anomaly' | 'delay' | 'default'
   const [kw, setKw] = useState('');
@@ -36,8 +37,8 @@ export default function Overview({ config: rootCfg }) {
     const url = '/api/mesh/matrix.json' + qs + (fresh ? (qs ? '&fresh=1' : '?fresh=1') : '');
     setLoading(true);
     getJSON(url, { timeout: 20000, signal: ctrl.signal })
-      .then((res) => { if (res && res.rows) setMatrix(res); })
-      .catch(() => {})
+      .then((res) => { if (res && res.rows) { setMatrix(res); setErr(false); } })
+      .catch((e) => { if (e && e.name !== 'AbortError') setErr(true); })
       .finally(() => setLoading(false));
     return () => ctrl.abort();
   }, [tw.mins, tw.custom, tw.range.start, tw.range.end]);
@@ -154,6 +155,13 @@ export default function Overview({ config: rootCfg }) {
         <StatCard tone={fleet.bad > 0 ? 'red' : 'green'} icon={STAT_ICONS.warn} value={fleet.bad} label={`全网异常链路 (${tw.label})`} />
       </Box>
 
+      {err && !matrix && (
+        <Box sx={{ mb: 2, px: 2.25, py: 1.5, borderRadius: '12px', border: '1px solid #fecaca', bgcolor: '#fff5f5', display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
+          <Typography sx={{ fontSize: 13, color: '#b91c1c', flex: 1 }}>全网态势数据加载失败，请稍后重试</Typography>
+          <Button size="small" variant="outlined" color="error" onClick={() => loadFleet(true)}>重试</Button>
+        </Box>
+      )}
+
       {matrix && (
         <Box sx={{
           mb: 2, borderRadius: '14px', overflow: 'hidden',
@@ -205,7 +213,7 @@ export default function Overview({ config: rootCfg }) {
           <Box sx={{ px: 2.25, py: 1.5 }}>
             {fleet.topBad.length > 0 ? (
               <>
-                <Typography sx={{ fontSize: 11, color: palette.text3, fontWeight: 700, letterSpacing: '.06em', mb: 1 }}>最痛的链路（点击看曲线）</Typography>
+                <Typography sx={{ fontSize: 11, color: palette.text3, fontWeight: 700, letterSpacing: '.06em', mb: 1 }}>优先关注的链路（偏离基线 · 点击看曲线）</Typography>
                 <Stack direction="row" flexWrap="wrap" gap={0.75}>
                   {fleet.topBad.map((b) => (
                     <Chip key={`${b.from}|${b.to}`} size="small" clickable onClick={() => openChartFor(b.from, b.to)}

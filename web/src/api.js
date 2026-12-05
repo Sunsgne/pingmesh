@@ -27,9 +27,19 @@ async function request(url, init = {}, timeout = 0, externalSignal = null) {
   }
 }
 
+// 安全解析: 代理/网关有时回传 HTML 错误页, 直接 JSON.parse 会抛出难以理解的 SyntaxError 且
+// 变成未处理的 Promise 拒绝; 这里统一转成带响应片段的 HttpError, 调用方 errorText 可读。
+function parseJSONStrict(text) {
+  try {
+    return JSON.parse(text);
+  } catch (e) {
+    throw new HttpError(502, (text || '').trim() || '响应非 JSON');
+  }
+}
+
 export async function getJSON(url, { timeout = 0, signal = null } = {}) {
   const text = await request(url, {}, timeout, signal);
-  return JSON.parse(text);
+  return parseJSONStrict(text);
 }
 
 export async function getText(url, { timeout = 0, signal = null } = {}) {
@@ -103,7 +113,7 @@ export async function postForm(url, data = {}, { timeout = 0, signal = null } = 
     headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=UTF-8', 'X-Requested-With': 'XMLHttpRequest' },
     body: jqParam(data),
   }, timeout, signal);
-  return JSON.parse(text);
+  return parseJSONStrict(text);
 }
 
 export function errorText(e, fallback = '请求失败') {

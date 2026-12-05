@@ -228,6 +228,12 @@ const meshSx = {
   '&.mesh-zoom-heat .mesh-cell:hover': { transform: 'scale(1.28)' },
   '&.mesh-zoom-heat .mesh-cell.na:hover, &.mesh-zoom-heat .mesh-cell.self:hover': noHover,
   '&.mesh-zoom-heat .mesh-cell.self': { fontSize: 0 },
+  // 尊重系统「减少动态效果」偏好: 关闭悬停缩放/过渡, 避免前庭不适
+  '@media (prefers-reduced-motion: reduce)': {
+    '& .mesh-cell': { transition: 'none' },
+    '& .mesh-cell:hover': { transform: 'none' },
+    '&.mesh-zoom-heat .mesh-cell:hover': { transform: 'none' },
+  },
   // 手机: 行头只留节点名(放在最后, 覆盖前面各档位的规则)
   '@media (max-width:600px)': {
     '& .mesh-table th.row-h': { pr: '6px' },
@@ -608,11 +614,14 @@ export default function Pingmesh({ config }) {
       const heat = cellHeat(c);
       stTotal++; stDelays.push(c.avgdelay || 0);
       if (anom) stBad++; else stOk++;
+      const cellLabel = `${s.Name} 到 ${nodeName(cfg, t)}，延迟 ${Math.round(c.avgdelay || 0)} 毫秒${c.loss ? `，丢包 ${c.loss}%` : ''}${anom ? '，异常' : ''}`;
       return (
         <td key={t}>
           <div className={'mesh-cell' + (anom ? ' anom' : '') + focusCls}
             style={{ background: heat.bg, color: heat.fg }}
-            title={cellTip(s.Name, nodeName(cfg, t), c)} onClick={() => openCell(s.Addr, t)}>
+            role="button" tabIndex={0} aria-label={cellLabel}
+            title={cellTip(s.Name, nodeName(cfg, t), c)} onClick={() => openCell(s.Addr, t)}
+            onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openCell(s.Addr, t); } }}>
             <CellBody c={c} cellPx={cellPx} metric={metric} />
           </div>
         </td>
