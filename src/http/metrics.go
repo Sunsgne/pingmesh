@@ -67,6 +67,16 @@ func writeMetrics(b *strings.Builder) {
 	mHelp(b, "pingmesh_acting_master", "本节点是否为当前代理主节点", "gauge")
 	mGauge(b, "pingmesh_acting_master", bool01(g.IsActingMaster()))
 
+	es := g.GetElectionSnapshot()
+	mHelp(b, "pingmesh_election_term", "法定多数选主当前任期号", "gauge")
+	mGauge(b, "pingmesh_election_term", float64(es.Term))
+	mHelp(b, "pingmesh_election_quorum_size", "法定多数所需票数", "gauge")
+	mGauge(b, "pingmesh_election_quorum_size", float64(es.QuorumSize))
+	mHelp(b, "pingmesh_election_quorum_acks", "最近一次选主/租约心跳确认数", "gauge")
+	mGauge(b, "pingmesh_election_quorum_acks", float64(es.LastAcks))
+	mHelp(b, "pingmesh_election_quorum_mode", "法定多数选主模式是否生效(1=quorum, 0=legacy/standalone)", "gauge")
+	mGauge(b, "pingmesh_election_quorum_mode", bool01(es.Mode == "quorum"))
+
 	// 集群成员
 	net := g.SnapshotNetwork()
 	total, mesh := 0, 0

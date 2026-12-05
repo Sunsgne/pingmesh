@@ -25,6 +25,7 @@ func configClusterRoutes() {
 			return
 		}
 		v := g.LocalVersion()
+		es := g.GetElectionSnapshot()
 		g.CfgLock.RLock()
 		addr, name, modeType := g.Cfg.Addr, g.Cfg.Name, g.Cfg.Mode["Type"]
 		g.CfgLock.RUnlock()
@@ -37,10 +38,42 @@ func configClusterRoutes() {
 			"conflicts": len(g.ListConflicts()),
 			"mode":      modeType,
 			"acting":    g.IsActingMaster(),
+			"term":      es.Term,
+			"leader":    es.Leader,
 			"userrev":   g.UserRev(),
 			"alertrev":  funcs.AlertStateRev(),
 			"commit":    g.BuildCommit,
 		})
+	})
+
+	// Raft/Quorum 拉票接口(节点间互信 HMAC 验签)
+	http.HandleFunc("/api/cluster/vote.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
+			deny(w)
+			return
+		}
+		var req g.VoteRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		RenderJson(w, g.HandleVoteRequest(req))
+	})
+
+	// Raft/Quorum 领导者租约心跳接口(节点间互信 HMAC 验签)
+	http.HandleFunc("/api/cluster/heartbeat.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
+			deny(w)
+			return
+		}
+		var req g.HeartbeatRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		RenderJson(w, g.HandleHeartbeat(req))
 	})
 
 	// Push-on-Write 立即同步通知: 收到主节点推送后立即异步执行一次 ClusterSync（内置单飞防抖）

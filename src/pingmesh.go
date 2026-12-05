@@ -77,6 +77,7 @@ func main() {
 	sched := &scheduler{}
 	sched.start()
 	go sched.watchClock()
+	funcs.StartQuorumElection()
 	http.StartHttp()
 }
 

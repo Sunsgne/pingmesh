@@ -91,30 +91,42 @@ func ClusterSync() {
 	// 并发探测其他候选(限流, 避免大集群瞬时压力)
 	infos := probeAll(others, 4*time.Second)
 
-	// 选举代理主节点: 候选列表中优先级最高且可达者(自己始终视为可达)
+	// 选举代理主节点:
+	//   - Quorum 模式(默认): 由 QuorumTick() 按法定多数任期租约唯一裁决 SetActingMaster, 避免分区双主脑裂;
+	//   - Legacy 模式(PINGMESH_ELECTION_MODE=legacy): 保留旧优先级主备逻辑(便于回归对比与紧急回退)。
 	acting := ""
-	for _, ep := range candidates {
-		if g.IsSelfEndpoint(ep) {
-			acting = ep
-			break
+	selfActing := g.IsActingMaster()
+	if g.QuorumEnabled() {
+		es := g.GetElectionSnapshot()
+		if es.Leader != "" {
+			acting = es.Leader
 		}
-		if _, ok := infos[ep]; ok {
-			acting = ep
-			break
+		selfActing = g.IsActingMaster()
+	} else {
+		for _, ep := range candidates {
+			if g.IsSelfEndpoint(ep) {
+				acting = ep
+				break
+			}
+			if _, ok := infos[ep]; ok {
+				acting = ep
+				break
+			}
 		}
+		selfActing = acting == "" || g.IsSelfEndpoint(acting)
+		// 防抖: 备选节点要连续 2 轮都探测不到更高优先级的主节点才接管, 单次探测超时不切主
+		// (切主后新主节点没有告警状态, 会把进行中的故障全部重发一遍)。优先级最高的节点自身立即生效。
+		if selfActing && !g.IsActingMaster() && len(candidates) > 0 && !g.IsSelfEndpoint(candidates[0]) {
+			takeoverStreak++
+			if takeoverStreak < 2 {
+				selfActing = false
+			}
+		} else if !selfActing {
+			takeoverStreak = 0
+		}
+		g.SetActingMaster(selfActing)
+		g.SetElectionMeta("legacy", len(candidates)/2+1, len(infos)+1)
 	}
-	selfActing := acting == "" || g.IsSelfEndpoint(acting)
-	// 防抖: 备选节点要连续 2 轮都探测不到更高优先级的主节点才接管, 单次探测超时不切主
-	// (切主后新主节点没有告警状态, 会把进行中的故障全部重发一遍)。优先级最高的节点自身立即生效。
-	if selfActing && !g.IsActingMaster() && len(candidates) > 0 && !g.IsSelfEndpoint(candidates[0]) {
-		takeoverStreak++
-		if takeoverStreak < 2 {
-			selfActing = false
-		}
-	} else if !selfActing {
-		takeoverStreak = 0
-	}
-	g.SetActingMaster(selfActing)
 
 	// LWW: 在可达候选中挑选最新配置源(旧版本节点无纪元概念, 不作为同步源)
 	local := g.LocalVersion()
@@ -458,16 +470,30 @@ func ClusterStatus() map[string]interface{} {
 		nodes = append(nodes, n)
 	}
 
-	// 推导集群层面的代理主节点(优先级最高且在线者)
+	// 推导集群层面的代理主节点: Quorum 模式优先展示当前实际持租约的领导者
 	actingEp := ""
-	for _, ep := range candidates {
-		if g.IsSelfEndpoint(ep) {
-			actingEp = ep
-			break
+	es := g.GetElectionSnapshot()
+	if g.QuorumEnabled() {
+		for _, n := range nodes {
+			if n.Online && n.Acting {
+				actingEp = n.Endpoint
+				break
+			}
 		}
-		if _, ok := infos[ep]; ok {
-			actingEp = ep
-			break
+		if actingEp == "" && es.Leader != "" {
+			actingEp = es.Leader
+		}
+	}
+	if actingEp == "" {
+		for _, ep := range candidates {
+			if g.IsSelfEndpoint(ep) {
+				actingEp = ep
+				break
+			}
+			if _, ok := infos[ep]; ok {
+				actingEp = ep
+				break
+			}
 		}
 	}
 	// 收敛判定: 在线节点纪元是否一致(旧版本节点无纪元概念, 不参与判定)
@@ -491,15 +517,19 @@ func ClusterStatus() map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"status":     "true",
-		"self":       selfEp,
-		"acting":     actingEp,
-		"masterauto": g.MasterAutoEnabled(),
-		"primary":    g.MasterEndpoint(),
-		"standbys":   cfgStandbys,
-		"maxepoch":   maxEpoch,
-		"converged":  converged,
-		"nodes":      nodes,
+		"status":        "true",
+		"self":          selfEp,
+		"acting":        actingEp,
+		"election_mode": es.Mode,
+		"term":          es.Term,
+		"quorum_size":   es.QuorumSize,
+		"quorum_acks":   es.LastAcks,
+		"masterauto":    g.MasterAutoEnabled(),
+		"primary":       g.MasterEndpoint(),
+		"standbys":      cfgStandbys,
+		"maxepoch":      maxEpoch,
+		"converged":     converged,
+		"nodes":         nodes,
 	}
 }
 
