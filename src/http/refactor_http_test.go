@@ -2,6 +2,7 @@ package http
 
 import (
 	"compress/gzip"
+	"context"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -91,5 +92,21 @@ func TestBFFCacheSingleFlightAndTTL(t *testing.T) {
 	})
 	if string(res) != `{"ok":"fresh"}` || atomic.LoadInt32(&calls) != 2 {
 		t.Fatalf("expected bypass refresh, got %q calls=%d", string(res), atomic.LoadInt32(&calls))
+	}
+}
+
+func TestFetchPeerJSONAutoDecompressesGzip(t *testing.T) {
+	srv := httptest.NewServer(gzipMiddleware(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+		w.Write([]byte(`{"from":"10.100.1.3","status":"ok"}`))
+	})))
+	defer srv.Close()
+
+	var out map[string]string
+	if err := fetchPeerJSON(context.Background(), srv.URL+"/api/pingmesh.json", 3*time.Second, &out); err != nil {
+		t.Fatalf("fetchPeerJSON failed on gzipped peer response: %v", err)
+	}
+	if out["from"] != "10.100.1.3" || out["status"] != "ok" {
+		t.Fatalf("unexpected decoded map: %+v", out)
 	}
 }

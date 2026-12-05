@@ -87,13 +87,13 @@ var (
 )
 
 // fetchPeerJSON 带 HMAC 签名并发拉取探测节点 JSON（复用 SharedTransport 连接池）。
+// 注意：不要手动设置 Accept-Encoding 头，以便 Go http.Transport 自动协商 gzip 并透明解压 resp.Body。
 func fetchPeerJSON(ctx context.Context, rawURL string, timeout time.Duration, out interface{}) error {
 	signed := g.SignURL(rawURL, g.GetPassword())
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, signed, nil)
 	if err != nil {
 		return err
 	}
-	req.Header.Set("Accept-Encoding", "gzip")
 	client := g.NewHTTPClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
@@ -545,20 +545,24 @@ func configMeshBFFRoutes() {
 				if g.Db == nil {
 					return res
 				}
-				rows, err := g.Db.QueryContext(ctx, `SELECT logtime, targetip, targetname, tracert, fromip, fromname, ifnull(alerttype,''), ifnull(reason,''), ifnull(tag,''), ifnull(avgdelay,0), ifnull(loss,0), ifnull(jitter,0), ifnull(acktime,''), ifnull(ackby,''), ifnull(ackreason,'') FROM alertlog WHERE logtime >= ? AND logtime <= ? ORDER BY logtime DESC LIMIT 300`, startStr[:minLen(len(startStr), 16)], endStr[:minLen(len(endStr), 16)])
+				rows, err := g.Db.QueryContext(ctx, `SELECT id, logtime, targetip, targetname, ifnull(tracert,''), ifnull(fromip,''), ifnull(fromname,''), ifnull(alerttype,''), ifnull(reason,''), ifnull(tag,''), ifnull(avgdelay,0), ifnull(loss,0), ifnull(jitter,0), ifnull(ack,0), ifnull(acktime,''), ifnull(ackby,''), ifnull(ackreason,'') FROM alertlog WHERE logtime >= ? AND logtime <= ? ORDER BY logtime DESC LIMIT 300`, startStr[:minLen(len(startStr), 16)], endStr[:minLen(len(endStr), 16)])
 				if err != nil {
 					return res
 				}
 				defer rows.Close()
 				for rows.Next() {
+					var id, ack int
 					var logtime, tip, tname, tr, fip, fname, atype, reason, tag, ackt, ackb, ackr string
 					var avg, loss, jit float64
-					if rows.Scan(&logtime, &tip, &tname, &tr, &fip, &fname, &atype, &reason, &tag, &avg, &loss, &jit, &ackt, &ackb, &ackr) == nil {
+					if rows.Scan(&id, &logtime, &tip, &tname, &tr, &fip, &fname, &atype, &reason, &tag, &avg, &loss, &jit, &ack, &ackt, &ackb, &ackr) == nil {
+						if fip == "" {
+							fip = selfAddr
+						}
 						res = append(res, map[string]interface{}{
-							"Logtime": logtime, "Targetip": tip, "Targetname": tname, "Tracert": tr,
+							"Id": id, "Logtime": logtime, "Targetip": tip, "Targetname": tname, "Tracert": tr,
 							"Fromip": fip, "Fromname": fname, "AlertType": atype, "Reason": reason,
 							"Tag": tag, "AvgDelay": avg, "Loss": loss, "Jitter": jit,
-							"AckTime": ackt, "AckBy": ackb, "AckReason": ackr,
+							"Ack": ack, "Acktime": ackt, "Ackby": ackb, "Ackreason": ackr,
 						})
 					}
 				}
@@ -571,15 +575,17 @@ func configMeshBFFRoutes() {
 					q := url.Values{}
 					q.Set("start", startStr)
 					q.Set("end", endStr)
-					var remoteEvents []funcs.AlertEventRecord
-					if err := fetchPeerJSON(ctx, "http://"+masterEp+"/api/alertevents.json?"+q.Encode(), 5*time.Second, &remoteEvents); err == nil {
-						events = remoteEvents
+					var remoteEvents struct {
+						Events []funcs.AlertEventRecord `json:"events"`
+					}
+					if err := fetchPeerJSON(ctx, "http://"+masterEp+"/api/alertevents.json?"+q.Encode(), 5*time.Second, &remoteEvents); err == nil && remoteEvents.Events != nil {
+						events = remoteEvents.Events
 					}
 					var remoteGM struct {
-						Items []funcs.GlobalMuteRow `json:"items"`
+						Mutes []funcs.GlobalMuteRow `json:"mutes"`
 					}
-					if err := fetchPeerJSON(ctx, "http://"+masterEp+"/api/globalmute.json", 5*time.Second, &remoteGM); err == nil && remoteGM.Items != nil {
-						globalMutes = remoteGM.Items
+					if err := fetchPeerJSON(ctx, "http://"+masterEp+"/api/globalmute.json?action=list", 5*time.Second, &remoteGM); err == nil && remoteGM.Mutes != nil {
+						globalMutes = remoteGM.Mutes
 					}
 				}
 			}
@@ -604,6 +610,9 @@ func configMeshBFFRoutes() {
 					if includeDetails {
 						for _, it := range localAlerts() {
 							it["_agent"] = m.Addr
+							if fn, _ := it["Fromname"].(string); fn == "" {
+								it["Fromname"] = m.Name
+							}
 							allDetails = append(allDetails, it)
 						}
 					}
@@ -615,11 +624,15 @@ func configMeshBFFRoutes() {
 				go func(member g.NetworkMember) {
 					defer wg.Done()
 					defer func() { <-sem }()
-					var nodeMutes []map[string]interface{}
-					uMute := fmt.Sprintf("http://%s:%d/api/mute.json", member.Addr, port)
-					if err := fetchPeerJSON(ctx, uMute, 5*time.Second, &nodeMutes); err == nil {
+					var muteResp struct {
+						Mutes    []map[string]interface{} `json:"mutes"`
+						From     string                   `json:"from"`
+						FromName string                   `json:"fromname"`
+					}
+					uMute := fmt.Sprintf("http://%s:%d/api/mute.json?action=list", member.Addr, port)
+					if err := fetchPeerJSON(ctx, uMute, 5*time.Second, &muteResp); err == nil {
 						mu.Lock()
-						for _, it := range nodeMutes {
+						for _, it := range muteResp.Mutes {
 							it["_agent"] = member.Addr
 							it["_agentName"] = member.Name
 							allMutes = append(allMutes, it)
@@ -629,12 +642,19 @@ func configMeshBFFRoutes() {
 					if !includeDetails {
 						return
 					}
-					var nodeAlerts []map[string]interface{}
+					var alertTuple []json.RawMessage
 					uAlert := fmt.Sprintf("http://%s:%d/api/alert.json?%s", member.Addr, port, aqs)
-					if err := fetchPeerJSON(ctx, uAlert, 6*time.Second, &nodeAlerts); err != nil {
+					if err := fetchPeerJSON(ctx, uAlert, 6*time.Second, &alertTuple); err != nil {
 						mu.Lock()
 						failed = append(failed, member.Addr)
 						mu.Unlock()
+						return
+					}
+					if len(alertTuple) < 2 {
+						return
+					}
+					var nodeAlerts []map[string]interface{}
+					if err := json.Unmarshal(alertTuple[1], &nodeAlerts); err != nil {
 						return
 					}
 					mu.Lock()
