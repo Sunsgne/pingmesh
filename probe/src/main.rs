@@ -252,13 +252,15 @@ fn run(job: &Job) -> Output {
     let size = job.size;
 
     let mut rbuf = [0u8; 1600];
-    let mut drain = |rtts: &mut Vec<Vec<f64>>| {
+    let mut received: usize = 0;
+    let mut drain = |rtts: &mut Vec<Vec<f64>>, recvd: &mut usize| {
         while let Some((len, rx_ns)) = sock.recv_stamped(&mut rbuf) {
             if let Some((ti, pi, tx_ns)) = parse_reply(&rbuf[..len], id, n, count) {
                 if rx_ns >= tx_ns {
                     let ms = (rx_ns - tx_ns) as f64 / 1_000_000.0;
                     if ms * 1_000_000.0 <= timeout_ns as f64 && rtts[ti][pi] < 0.0 {
                         rtts[ti][pi] = ms;
+                        *recvd += 1;
                     }
                 }
             }
@@ -267,6 +269,7 @@ fn run(job: &Job) -> Output {
 
     let start_mono = now_ns(libc::CLOCK_MONOTONIC);
     let mut k: u64 = 0;
+    let mut sent_valid: usize = 0;
     let mut last_send_mono = start_mono;
     // 轮主序(与 Go RunPingBatchPaced 一致): 外层包序, 内层目标
     for pi in 0..count {
@@ -278,17 +281,22 @@ fn run(job: &Job) -> Output {
             if let Some(addr) = &addrs[ti] {
                 let tx_ns = now_ns(libc::CLOCK_REALTIME);
                 let pkt = build_echo(id, (pi * n + ti) as u16, tx_ns, ti as u16, pi as u16, size);
-                sock.sendto(&pkt, addr);
-                last_send_mono = now_ns(libc::CLOCK_MONOTONIC);
+                if sock.sendto(&pkt, addr) > 0 {
+                    sent_valid += 1;
+                    last_send_mono = now_ns(libc::CLOCK_MONOTONIC);
+                }
             }
-            drain(&mut rtts);
+            drain(&mut rtts, &mut received);
         }
     }
 
-    // 末包发出后最多再等一个 timeout, 期间持续排空; 用 poll 让出 CPU
+    // 末包发出后最多再等一个 timeout, 期间持续排空; 所有已发包均已收到唯一回包时立即提前结束(零精度损失)
     let deadline = last_send_mono + timeout_ns;
     loop {
-        drain(&mut rtts);
+        drain(&mut rtts, &mut received);
+        if received >= sent_valid {
+            break;
+        }
         let now = now_ns(libc::CLOCK_MONOTONIC);
         if now >= deadline {
             break;
@@ -301,7 +309,7 @@ fn run(job: &Job) -> Output {
         };
         unsafe { libc::poll(&mut pfd, 1, remain_ms.max(1)) };
     }
-    drain(&mut rtts);
+    drain(&mut rtts, &mut received);
 
     Output { rtts }
 }
