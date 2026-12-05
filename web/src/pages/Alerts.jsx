@@ -8,6 +8,7 @@ import { Badge, EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel, Responsive
 import MtrTable from '../components/MtrTable';
 import { useToast } from '../components/Feedback';
 import { dlocal, fmtBeijing, getJSON, nestedQs, nodeBase, nodeName, postForm, runPool } from '../api';
+import { useApp } from '../boot';
 import { mono, palette } from '../theme';
 
 const RANGES = [
@@ -104,6 +105,7 @@ function SpDialog({ open, onClose, title, children, actions, wide = false, bodyS
 
 export default function Alerts({ user, config: cfg, isAdmin }) {
   const toast = useToast();
+  const { navigate } = useApp();
   const timeout = Math.max(((cfg.Base && cfg.Base.Timeout) || 5) * 1000, 10000);
   const [range, setRange] = useState('today');
   const [crStart, setCrStart] = useState('');
@@ -112,6 +114,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
   const [events, setEvents] = useState([]);
   const [eventOpen, setEventOpen] = useState(null);
   const [showLinks, setShowLinks] = useState(false);
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'open' | 'closed'
   const [count, setCount] = useState(null);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
@@ -136,6 +139,17 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
 
   const allNodes = useMemo(() => Object.values(cfg.Network || {}).sort((a, b) => (a.Name || a.Addr).localeCompare(b.Name || b.Addr)), [cfg]);
 
+  // 一键跳转到故障发生窗口的 Pingmesh 矩阵回溯视图（前后各扩 10 分钟）
+  const replayInMatrix = (ev) => {
+    const parseTs = (s) => new Date(String(s).replace(' ', 'T') + '+08:00').getTime();
+    const sMs = parseTs(ev.opened) - 10 * 60000;
+    const eMs = (ev.closed ? parseTs(ev.closed) : Date.now()) + 10 * 60000;
+    const sStr = fmtBeijing(new Date(sMs));
+    const eStr = fmtBeijing(new Date(Math.min(eMs, Date.now())));
+    setEventOpen(null);
+    navigate(`/pingmesh.html?start=${encodeURIComponent(sStr)}&end=${encodeURIComponent(eStr)}`);
+  };
+
   const loadMutes = useCallback(() => {
     const seq = ++muteSeq.current;
     if (muteCtrl.current) muteCtrl.current.abort();
@@ -159,7 +173,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
     });
   }, [cfg, timeout]);
 
-  const getdata = useCallback((rg) => {
+  const getdata = useCallback((rg, { fresh = false } = {}) => {
     const seq = ++alertSeq.current;
     if (alertCtrl.current) alertCtrl.current.abort();
     const ctrl = new AbortController();
@@ -171,26 +185,49 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
     setLoading(true);
     const win = rangeWindow(rg, crRef.current.crStart, crRef.current.crEnd);
     const qs = '?start=' + encodeURIComponent(win[0]) + '&end=' + encodeURIComponent(win[1]);
-    runPool(agents, 6, async (n) => {
-      const base = nodeBase(cfg, n.Addr);
-      try {
-        const result = await getJSON(base + '/api/alert.json' + nestedQs(base, qs), { timeout, signal: ctrl.signal });
-        return (result && result[1]) || [];
-      } catch (e) {
-        return [];
-      }
-    }, { signal: ctrl.signal }).then((lists) => {
-      if (seq !== alertSeq.current || ctrl.signal.aborted) return;
-      const all = lists.flat();
-      all.sort((a, b) => (a.Logtime < b.Logtime ? 1 : -1));
-      setRows(all);
-      setCount(all.length);
-      setLoading(false);
-    });
-    getJSON('/api/alertevents.json' + qs, { timeout, signal: ctrl.signal })
-      .then((res) => { if (seq === alertSeq.current && !ctrl.signal.aborted) setEvents((res && res.events) || []); })
-      .catch(() => { if (seq === alertSeq.current && !ctrl.signal.aborted) setEvents([]); });
-    loadMutes();
+
+    // 优先走单一 BFF /api/mesh/alerts.json（把 ~38 次浏览器并发扇出降为 1 次 gzip 请求）
+    getJSON('/api/mesh/alerts.json' + qs + (fresh ? '&fresh=1' : ''), { timeout: Math.max(timeout, 15000), signal: ctrl.signal })
+      .then((res) => {
+        if (seq !== alertSeq.current || ctrl.signal.aborted) return;
+        if (res && res.status === 'true') {
+          const evs = res.events || [];
+          const details = res.details || [];
+          const gm = (res.globalMutes || []).map((m) => ({ ...m, _global: true, _from: '', _fromname: '全网' }));
+          const nm = (res.mutes || []).map((m) => ({ ...m, _global: false, _from: m._agent || '', _fromname: m._agentName || m._agent || '' }));
+          setEvents(evs);
+          setRows(details);
+          setCount(details.length);
+          setMutes([...gm, ...nm]);
+          setLoading(false);
+          return;
+        }
+        throw new Error('fallback');
+      })
+      .catch((e) => {
+        if (seq !== alertSeq.current || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
+        // 降级路径（兼容旧版本后端）
+        runPool(agents, 6, async (n) => {
+          const base = nodeBase(cfg, n.Addr);
+          try {
+            const result = await getJSON(base + '/api/alert.json' + nestedQs(base, qs), { timeout, signal: ctrl.signal });
+            return (result && result[1]) || [];
+          } catch (err) {
+            return [];
+          }
+        }, { signal: ctrl.signal }).then((lists) => {
+          if (seq !== alertSeq.current || ctrl.signal.aborted) return;
+          const all = lists.flat();
+          all.sort((a, b) => (a.Logtime < b.Logtime ? 1 : -1));
+          setRows(all);
+          setCount(all.length);
+          setLoading(false);
+        });
+        getJSON('/api/alertevents.json' + qs, { timeout, signal: ctrl.signal })
+          .then((res) => { if (seq === alertSeq.current && !ctrl.signal.aborted) setEvents((res && res.events) || []); })
+          .catch(() => { if (seq === alertSeq.current && !ctrl.signal.aborted) setEvents([]); });
+        loadMutes();
+      });
   }, [cfg, timeout, loadMutes]);
 
   useEffect(() => {
@@ -226,12 +263,14 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
   const q = query.trim().toLowerCase();
   const filteredLinks = useMemo(() => (q === '' ? view : view.filter((v) => v.blob.indexOf(q) >= 0)), [view, q]);
   const eventView = useMemo(() => events.filter((ev) => {
+    if (statusFilter === 'open' && !ev.open) return false;
+    if (statusFilter === 'closed' && ev.open) return false;
     if (q === '') return true;
     const blob = [ev.id, ev.headline, ev.judgment, ev.ack_reason, ...(ev.lines || []), ...(ev.members || []).map((m) => m.name)]
       .filter(Boolean).join(' ').toLowerCase();
     return blob.indexOf(q) >= 0;
-  }), [events, q]);
-  useEffect(() => { setEvPage(1); setLinkPage(1); }, [q]);
+  }), [events, q, statusFilter]);
+  useEffect(() => { setEvPage(1); setLinkPage(1); }, [q, statusFilter]);
 
   const pagedEvents = useMemo(() => eventView.slice((evPage - 1) * PAGE_SIZE, evPage * PAGE_SIZE), [eventView, evPage]);
   const pagedLinks = useMemo(() => filteredLinks.slice((linkPage - 1) * PAGE_SIZE, linkPage * PAGE_SIZE), [filteredLinks, linkPage]);
@@ -420,9 +459,17 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
             )}
           </Box>
           <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
+            <Box sx={{ display: { xs: 'none', md: 'inline' } }}><ToolbarLabel>状态</ToolbarLabel></Box>
+            <ToggleButtonGroup exclusive size="small" value={statusFilter} onChange={(_, v) => v && setStatusFilter(v)} sx={{ flexShrink: 0 }}>
+              <ToggleButton value="all" sx={{ py: '6px', lineHeight: 'normal' }}>全部</ToggleButton>
+              <ToggleButton value="open" sx={{ py: '6px', lineHeight: 'normal' }}>进行中</ToggleButton>
+              <ToggleButton value="closed" sx={{ py: '6px', lineHeight: 'normal' }}>已恢复</ToggleButton>
+            </ToggleButtonGroup>
+          </Box>
+          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
             <Box sx={{ display: { xs: 'none', md: 'inline' } }}><ToolbarLabel>筛选</ToolbarLabel></Box>
             <TextField size="small" value={query} placeholder="节点 / 事件编号..." onChange={(e) => setQuery(e.target.value)}
-              sx={{ width: 'min(230px,100%)', '@media (max-width:600px)': { width: '100%' } }} />
+              sx={{ width: 'min(220px,100%)', '@media (max-width:600px)': { width: '100%' } }} />
           </Box>
         </ToolbarBox>
         <ResponsiveTable sx={{ mx: { xs: '-14px', md: '-18px' } }}>
@@ -439,6 +486,9 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
                   <TableCell sx={{ width: 168, whiteSpace: 'nowrap' }}>{ev.opened}</TableCell>
                   <TableCell sx={{ width: 130, fontFamily: mono, fontSize: 12.5, whiteSpace: 'nowrap' }}>#{ev.id}</TableCell>
                   <TableCell sx={{ fontWeight: 700 }}>
+                    {ev.severity === 'warning'
+                      ? <Badge tone="yellow" sx={{ mr: 0.75 }}>P2 警告</Badge>
+                      : <Badge tone="red" sx={{ mr: 0.75 }}>P1 严重</Badge>}
                     {ev.kind === 'probe' && <Badge tone="orange" sx={{ mr: 0.75 }}>探针离线</Badge>}
                     {ev.kind !== 'probe' && (ev.suspects || []).length > 0 && (
                       <Badge tone={ev.suspects[0].kind.startsWith('node_') ? 'red' : 'yellow'} sx={{ mr: 0.75 }}>
@@ -460,6 +510,8 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>
                     <Link component="button" underline="none" onClick={() => setEventOpen(ev)}
                       sx={{ fontSize: 13.5, color: palette.primary, mr: 1.25 }}>查看</Link>
+                    <Link component="button" underline="none" onClick={() => replayInMatrix(ev)}
+                      sx={{ fontSize: 12.5, color: palette.text2, mr: 1.25, '&:hover': { color: palette.primary } }}>矩阵回溯</Link>
                     {isAdmin && ev.open && !ev.acked && (
                       <Button variant="outlined" size="small" sx={btnSm} onClick={() => openEventAck(ev)}>确认</Button>
                     )}
@@ -548,8 +600,13 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
       )}
 
       <SpDialog open={!!eventOpen} onClose={() => setEventOpen(null)} title={eventOpen ? `#${eventOpen.id}` : ''} wide
-        actions={eventOpen && isAdmin && eventOpen.open && !eventOpen.acked ? (
-          <Button variant="contained" onClick={() => openEventAck(eventOpen)}>确认并停止催办</Button>
+        actions={eventOpen ? (
+          <>
+            <Button variant="outlined" onClick={() => replayInMatrix(eventOpen)}>在矩阵中回溯该时段 →</Button>
+            {isAdmin && eventOpen.open && !eventOpen.acked && (
+              <Button variant="contained" onClick={() => openEventAck(eventOpen)}>确认并停止催办</Button>
+            )}
+          </>
         ) : null}>
         {eventOpen && (
           <Box>

@@ -128,7 +128,8 @@ function ConfigEditor({ config }) {
     setConflictMsg('');
     postJq('/api/saveconfig.json', { config: JSON.stringify(finalCfg) }).then((res) => {
       if (res.status === 'true') {
-        toast('配置保存成功', 'ok');
+        const pt = parseInt(res.pushTargets, 10) || 0;
+        toast(pt > 0 ? `配置保存成功，正在实时推送至 ${pt} 个节点` : '配置保存成功', 'ok');
         // 保存后版本号已变, 页面副本要跟上, 否则下一次保存会被当作过期副本拒绝
         if (res.epoch) finalCfg.Mode = { ...(finalCfg.Mode || {}), Epoch: res.epoch };
         cfgRef.current = finalCfg;
@@ -201,7 +202,7 @@ function ConfigEditor({ config }) {
       }}>
         <Btn primary disabled={saving} onClick={save}>{saving ? '保存中...' : '保存配置'}</Btn>
         {dirty && <Box component="span" sx={{ fontSize: 12.5, color: '#b45309', fontWeight: 600 }}>有未保存的修改</Box>}
-        <Box component="span" sx={{ fontSize: 12.5, color: palette.text3 }}>保存后约 1 分钟内生效；互 PING 节点会按各自配置同步</Box>
+        <Box component="span" sx={{ fontSize: 12.5, color: palette.text3 }}>保存后立即推送全网节点（1~2 秒生效），60 秒周期同步兜底</Box>
       </Box>
     </Card>
   );

@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import {
-  Box, Button, Checkbox, Dialog, DialogContent, DialogTitle, IconButton, MenuItem, Table, TableBody, TableCell,
-  TableHead, TableRow, TextField, Typography,
+  Box, Button, Checkbox, Chip, Dialog, DialogContent, DialogTitle, IconButton, MenuItem, Stack, Table, TableBody, TableCell,
+  TableHead, TableRow, TextField, ToggleButton, ToggleButtonGroup, Typography,
 } from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
 import { Badge, Panel, Spinner, ToolbarBox, ToolbarLabel, ResponsiveTable } from '../components/ui';
@@ -99,13 +99,80 @@ export default function Tools({ config: cfg }) {
   const [allChecked, setAllChecked] = useState(true);
   const [checked, setChecked] = useState({});
   const [rows, setRows] = useState({});
+  const [sortBy, setSortBy] = useState('default'); // 'default' | 'delay' | 'loss'
   const [mtr, setMtr] = useState(null);
   const runSeq = useRef(0);
   const meta = TYPE_META[type];
 
+  const groups = useMemo(() => {
+    const s = new Set();
+    nodes.forEach((n) => { if (n.Group) s.add(n.Group); });
+    return [...s].sort();
+  }, [nodes]);
+
   const keyOf = (n) => `${n.Addr}:${cfg.Port}`;
   const isChecked = (k) => checked[k] !== false;
   const setRow = (k, v) => setRows((r) => ({ ...r, [k]: v }));
+
+  const selectGroup = (grp) => {
+    const next = {};
+    nodes.forEach((n) => { next[keyOf(n)] = (n.Group || '') === grp; });
+    setChecked(next);
+    setAllChecked(false);
+  };
+
+  const metricOf = (n) => {
+    const r = rows[keyOf(n)];
+    if (!r || r.state !== 'ok' || !r.res) return { delay: 1e9, loss: -1 };
+    if (type === 'icmp' || type === 'tcp') return { delay: Number(r.res.ping?.AvgDelay ?? 1e9), loss: Number(r.res.ping?.LossPk ?? 0) };
+    if (type === 'http') return { delay: Number(r.res.http?.totalms ?? 1e9), loss: r.res.http?.code >= 400 ? 100 : 0 };
+    if (type === 'dns') return { delay: Number(r.res.dns?.ms ?? 1e9), loss: 0 };
+    if (type === 'mtr') {
+      const hops = r.res.mtr || [];
+      return { delay: hops.length ? (hops[hops.length - 1].Avg / 1e6) : 1e9, loss: 0 };
+    }
+    return { delay: 1e9, loss: -1 };
+  };
+
+  const sortedNodes = useMemo(() => {
+    if (sortBy === 'default') return nodes;
+    return [...nodes].sort((a, b) => {
+      const ma = metricOf(a); const mb = metricOf(b);
+      if (sortBy === 'loss') return (mb.loss - ma.loss) || (ma.delay - mb.delay);
+      return ma.delay - mb.delay;
+    });
+  }, [nodes, rows, sortBy, type]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  const hasResults = Object.values(rows).some((r) => r && (r.state === 'ok' || r.state === 'bad' || r.state === 'fail'));
+  const copyReport = () => {
+    const lines = [`[${TYPE_META[type].label}] 目标: ${target.trim()} (${new Date().toLocaleString('zh-CN')})`];
+    sortedNodes.forEach((n) => {
+      const r = rows[keyOf(n)];
+      if (!r || r.state === 'idle' || r.state === 'skip') return;
+      if (r.state === 'fail' || r.state === 'bad') {
+        lines.push(`- ${n.Name} (${n.Addr}): 异常 (${r.msg || '失败'})`);
+        return;
+      }
+      if (r.state !== 'ok' || !r.res) return;
+      if (type === 'icmp' || type === 'tcp') {
+        const p = r.res.ping || {};
+        lines.push(`- ${n.Name} (${n.Addr}): 均延迟 ${ms1(p.AvgDelay)} | 丢包 ${fmtLossPct(p.LossPk)} | 最小/最大 ${ms1(p.MinDelay)}/${ms1(p.MaxDelay)}`);
+      } else if (type === 'http') {
+        const h = r.res.http || {};
+        lines.push(`- ${n.Name} (${n.Addr}): HTTP ${h.code} | 总耗时 ${ms1(h.totalms)} | DNS ${ms1(h.dnsms)} | TTFB ${ms1(h.ttfbms)}`);
+      } else if (type === 'dns') {
+        const d = r.res.dns || {};
+        lines.push(`- ${n.Name} (${n.Addr}): ${(d.ips || []).join(', ')} (${ms1(d.ms)})`);
+      } else if (type === 'mtr') {
+        const hops = r.res.mtr || [];
+        const last = hops.length ? (hops[hops.length - 1].Avg / 1e6).toFixed(1) + 'ms' : '-';
+        lines.push(`- ${n.Name} (${n.Addr}): ${hops.length} 跳, 末跳 ${last}`);
+      }
+    });
+    navigator.clipboard.writeText(lines.join('\n'))
+      .then(() => toast('已复制诊断报告到剪贴板', 'ok'))
+      .catch(() => toast('复制失败，请检查浏览器剪贴板权限', 'err'));
+  };
 
   const changeType = (t) => {
     runSeq.current++;
@@ -183,7 +250,29 @@ export default function Tools({ config: cfg }) {
             <Button variant="contained" onClick={run} id="check-btn">开始检测</Button>
           </Box>
         </ToolbarBox>
-        <Typography sx={{ mb: 2, fontSize: 14 }}>{meta.hint}</Typography>
+        <Typography sx={{ mb: 1.5, fontSize: 13.5, color: palette.text2 }}>{meta.hint}</Typography>
+        <Stack direction="row" alignItems="center" flexWrap="wrap" gap={1} sx={{ mb: 2 }}>
+          {groups.length > 0 && (
+            <>
+              <Typography sx={{ fontSize: 12, color: palette.text3 }}>分组快选:</Typography>
+              <Chip size="small" label="全部" clickable onClick={() => toggleAll(true)} variant={allChecked ? 'filled' : 'outlined'} color={allChecked ? 'primary' : 'default'} />
+              {groups.map((g) => (
+                <Chip key={g} size="small" label={g} clickable variant="outlined" onClick={() => selectGroup(g)} />
+              ))}
+            </>
+          )}
+          <Box sx={{ flex: 1 }} />
+          <ToggleButtonGroup exclusive size="small" value={sortBy} onChange={(_, v) => v && setSortBy(v)}
+            sx={{ '& .MuiToggleButton-root': { py: '3px', px: '10px', fontSize: 12 } }}>
+            <ToggleButton value="default">默认顺序</ToggleButton>
+            <ToggleButton value="delay">延迟升序</ToggleButton>
+            <ToggleButton value="loss">丢包降序</ToggleButton>
+          </ToggleButtonGroup>
+          <Button size="small" variant="outlined" disabled={!hasResults} onClick={copyReport}
+            sx={{ py: '4px', px: 1.25, fontSize: 12, minWidth: 0 }}>
+            复制诊断报告
+          </Button>
+        </Stack>
 
         <ResponsiveTable dense>
           <Table sx={{ '& td, & th': { lineHeight: 'normal' }, '& td': { verticalAlign: 'middle' }, '& tbody tr:last-child td': { borderBottom: 'none' } }}>
@@ -197,7 +286,7 @@ export default function Tools({ config: cfg }) {
               </TableRow>
             </TableHead>
             <TableBody>
-              {nodes.map((n) => {
+              {sortedNodes.map((n) => {
                 const k = keyOf(n);
                 const row = rows[k];
                 const res = row && row.res && row.state !== 'run' ? row.res : null;

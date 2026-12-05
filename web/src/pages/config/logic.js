@@ -77,6 +77,8 @@ export function fillForm(cfg) {
     jointoken: txtVal(cfg.Password || ''),
     apisign: base.Apisign === 1,
     remindmin: selVal(String(base.Remindmin !== undefined ? base.Remindmin : 60), REMIND_VALUES),
+    alertsustain: base.Alertsustain !== -1,
+    mentionwarn: base.Mentionwarn === 1,
   });
   if (!cfg.Channels) cfg.Channels = [];
   if (!cfg.Chinamap) cfg.Chinamap = {};
@@ -122,9 +124,11 @@ export function collectFromForms(cfg, f) {
   B.Pingsize = parseInt(f.pingsize, 10) || 56;
   B.Apisign = f.apisign ? 1 : 0;
   B.Remindmin = parseInt(f.remindmin, 10) || 0;
-  if (B.Pinginterval * B.Pingcount > 55000) {
+  B.Alertsustain = f.alertsustain ? 1 : -1;
+  B.Mentionwarn = f.mentionwarn ? 1 : 0;
+  if (B.Pinginterval * B.Pingcount > 60000) {
     const tot = Math.round((B.Pinginterval * B.Pingcount) / 1000);
-    throw new Error('探测参数组合无效: 每分钟探测一轮, 一轮要发完全部包。当前 间隔' + B.Pinginterval + 'ms × ' + B.Pingcount + '包 = ' + tot + '秒, 超过55秒上限。改成例如 1000ms×30包 或 500ms×60包 即可');
+    throw new Error('探测参数组合无效: 每分钟探测一轮, 一轮要发完全部包。当前 间隔' + B.Pinginterval + 'ms × ' + B.Pingcount + '包 = ' + tot + '秒, 超过60秒上限。请调小间隔或包数');
   }
   cfg.Toollimit = parseInt(f.toollimit, 10) || 0;
   cfg.Topology.Tline = String(f.tline || '1');

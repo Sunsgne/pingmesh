@@ -179,6 +179,7 @@ function ClusterAdmin({ config }) {
   const online = nodes.filter((n) => n.online).length;
   const actingNode = res ? nodes.find((n) => n.endpoint === res.acting) || null : null;
   const selfNode = nodes.find((n) => n.self) || null;
+  const expectedCommit = (actingNode && actingNode.commit) || (selfNode && selfNode.commit) || '';
   const single = total <= 1;
   const showBanner = res && selfNode && !single && res.acting && res.acting !== res.self;
 
@@ -209,12 +210,13 @@ function ClusterAdmin({ config }) {
           <TableHead>
             <TableRow>
               <TableCell>节点</TableCell><TableCell>角色</TableCell><TableCell>状态</TableCell>
-              <TableCell>运行模式</TableCell><TableCell>配置纪元</TableCell><TableCell>最近变更</TableCell>
+              <TableCell>运行模式</TableCell><TableCell>构建版本</TableCell><TableCell>配置纪元</TableCell><TableCell>最近变更</TableCell>
             </TableRow>
           </TableHead>
           <TableBody>
             {nodes.map((n, i) => {
               const live = n.online && !n.legacy;
+              const commitDrift = live && expectedCommit && n.commit && n.commit !== expectedCommit;
               return (
                 <TableRow hover key={n.endpoint || i}>
                   <TableCell>
@@ -224,6 +226,14 @@ function ClusterAdmin({ config }) {
                   <TableCell><RoleBadge n={n} acting={res.acting} /></TableCell>
                   <TableCell><StatusBadge n={n} /></TableCell>
                   <TableCell>{live ? <Badge tone="gray">{n.mode || '-'}</Badge> : dash}</TableCell>
+                  <TableCell>
+                    {live && n.commit ? (
+                      <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
+                        <Box component="span" sx={{ fontFamily: mono, fontSize: 12 }}>{n.commit.substring(0, 7)}</Box>
+                        {commitDrift && <Badge tone="yellow" sx={{ fontSize: 10 }}>漂移</Badge>}
+                      </Box>
+                    ) : dash}
+                  </TableCell>
                   <TableCell>
                     {live ? <>
                       <Box component="span" sx={{ fontFamily: mono, fontSize: 12.5 }}>#{n.epoch}</Box>
@@ -281,7 +291,7 @@ function ClusterAdmin({ config }) {
       <Panel title="容灾说明" sx={{ mt: 2 }} bodySx={{ fontSize: 13, color: palette.text2, lineHeight: 2, p: { xs: '14px', md: 2.25 } }}>
         <b>配置永不丢失</b>：每个节点本地都持有一份完整配置副本，任意单点（含主节点）宕机都不会丢失。<br />
         <b>主挂自动接管</b>：主节点不可达时，下一优先级的在线候选自动成为代理主节点，继续接受配置变更与新节点加入。<br />
-        <b>全网收敛</b>：每条配置带单调递增的纪元；任何节点上的权威改动都会在下一同步周期（≤60秒）被全网采纳（纪元高者胜出）。<br />
+        <b>全网秒级收敛</b>：每条配置带单调递增的纪元；保存后通过 Push-on-Write 立即推送至全网节点（1~2 秒收敛），60 秒周期拉取继续作为兜底。<br />
         <b>监控数据去中心化</b>：探测数据分布存储在各自节点，全网矩阵由各节点实时汇总，无中心数据库单点。
       </Panel>
     </>

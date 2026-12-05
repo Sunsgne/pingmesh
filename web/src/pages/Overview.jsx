@@ -1,53 +1,50 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Box, Button, Chip, Stack } from '@mui/material';
-import { EmptyState, Panel, Spinner, StatCard } from '../components/ui';
+import { Box, Button, Checkbox, Chip, Stack, TextField, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
+import { Badge, EmptyState, Panel, Spinner, StatCard } from '../components/ui';
 import { STAT_ICONS } from '../components/icons';
 import { cardGrid, gridCols, PingCard } from '../components/PingCard';
 import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
 import PingChartDialog from '../components/PingChartDialog';
-import { useToast } from '../components/Feedback';
-import { delayLevel, fmtMs, getJSON, meshQueryString, nodeName, proxyMeshUrl, sourceNodes } from '../api';
-import { palette } from '../theme';
+import { delayLevel, fmtMs, getJSON, meshQueryString, nodeBase, nodeName, sourceNodes } from '../api';
+import { useApp } from '../boot';
+import { mono, palette } from '../theme';
 
 export default function Overview({ config: rootCfg }) {
-  const toast = useToast();
+  const { navigate } = useApp();
   const tw = useTimeWindow('index-time', 120);
   const nodes = useMemo(() => sourceNodes(rootCfg), [rootCfg]);
   const [agent, setAgent] = useState(rootCfg.Addr);
-  const [agentCfg, setAgentCfg] = useState(null);
-  const [cfgErr, setCfgErr] = useState('');
-  const [reloadTick, setReloadTick] = useState(0);
+  const [matrix, setMatrix] = useState(null);
   const [loading, setLoading] = useState(true);
-  const [stats, setStats] = useState({ delay: '-', bad: '-' });
+  const [badOnly, setBadOnly] = useState(false);
+  const [sortBy, setSortBy] = useState('anomaly'); // 'anomaly' | 'delay' | 'default'
+  const [kw, setKw] = useState('');
   const [chart, setChart] = useState(null);
 
   const isSelf = agent === rootCfg.Addr;
-  const base = isSelf ? '' : `/api/proxy.json?g=http://${agent}:${rootCfg.Port}`;
+  const base = nodeBase(rootCfg, agent);
+  // 集群全网已同步 Network 配置，切节点 0 延迟直接读取本地副本，无需多余拉取远端 /api/config.json
+  const agentMember = (rootCfg.Network || {})[agent] || { Addr: agent, Name: nodeName(rootCfg, agent), Ping: [] };
+  const agentName = agentMember.Name || nodeName(rootCfg, agent);
+  const rawTargets = agentMember.Ping || [];
 
-  useEffect(() => {
+  // 1 次 BFF 请求拿全网矩阵摘要 + 实时根因诊断，支撑真正意义上的全网总览 KPI 与异常速览
+  const loadFleet = useCallback((fresh = false) => {
     const ctrl = new AbortController();
-    let alive = true;
+    const mins = tw.custom ? null : Math.min(tw.mins || 60, 1440);
+    const qs = meshQueryString(mins, tw.custom);
+    const url = '/api/mesh/matrix.json' + qs + (fresh ? (qs ? '&fresh=1' : '?fresh=1') : '');
     setLoading(true);
-    setCfgErr('');
-    setAgentCfg(null);
-    setStats({ delay: '-', bad: '-' });
-    if (isSelf) {
-      setAgentCfg(rootCfg);
-      setLoading(false);
-      return () => { alive = false; ctrl.abort(); };
-    }
-    getJSON(base + '/api/config.json', { timeout: 10000, signal: ctrl.signal })
-      .then((cfg) => alive && setAgentCfg(cfg))
-      .catch((e) => {
-        if (!alive || (e && e.name === 'AbortError')) return;
-        setCfgErr('无法连接节点 ' + agent);
-        toast('无法连接节点 ' + agent, 'err');
-      })
-      .finally(() => alive && setLoading(false));
-    return () => { alive = false; ctrl.abort(); };
-  }, [agent, reloadTick, isSelf, rootCfg]); // eslint-disable-line react-hooks/exhaustive-deps
+    getJSON(url, { timeout: 20000, signal: ctrl.signal })
+      .then((res) => { if (res && res.rows) setMatrix(res); })
+      .catch(() => {})
+      .finally(() => setLoading(false));
+    return () => ctrl.abort();
+  }, [tw.mins, tw.custom, tw.range.start, tw.range.end]);
 
-  // 预设时间窗按配置周期自动推进(后台暂停)，避免页面开久后停留在旧窗口
+  useEffect(() => loadFleet(false), [loadFleet]);
+
+  // 预设时间窗按配置周期自动推进(后台暂停)
   useEffect(() => {
     const ms = Math.max(1, (rootCfg.Base && rootCfg.Base.Refresh) || 1) * 60 * 1000;
     const t = setInterval(() => {
@@ -56,51 +53,151 @@ export default function Overview({ config: rootCfg }) {
     return () => clearInterval(t);
   }, [rootCfg.Base, tw.custom, tw.refresh]);
 
-  const self = agentCfg ? (agentCfg.Network || {})[agentCfg.Addr] || {} : {};
-  const targets = self.Ping || [];
+  // 全网汇总 KPI + Top 异常链路
+  const fleet = useMemo(() => {
+    if (!matrix || !matrix.rows) return { links: '-', avg: '-', bad: '-', online: nodes.length, topBad: [] };
+    let links = 0; let sum = 0; let bad = 0;
+    const badList = [];
+    const failedSet = new Set(matrix.failed || []);
+    for (const s of nodes) {
+      const row = matrix.rows[s.Addr];
+      if (!row || !row.cells) continue;
+      const mon = new Set(s.Ping || []);
+      for (const [t, c] of Object.entries(row.cells)) {
+        if (t === s.Addr || !c || c.points === 0 || (mon.size > 0 && !mon.has(t))) continue;
+        links++;
+        sum += c.avgdelay || 0;
+        const lvl = delayLevel(c.avgdelay, c.loss, c.baseline);
+        if (lvl >= 3) {
+          bad++;
+          badList.push({
+            from: s.Addr, fromName: s.Name, to: t, toName: nodeName(rootCfg, t),
+            delay: c.avgdelay || 0, loss: c.loss || 0, lvl,
+          });
+        }
+      }
+    }
+    badList.sort((a, b) => (b.loss - a.loss) || (b.delay - a.delay));
+    return {
+      links,
+      avg: links > 0 ? fmtMs(sum / links) + ' ms' : '-',
+      bad,
+      online: Math.max(0, nodes.length - failedSet.size),
+      failed: matrix.failed || [],
+      topBad: badList.slice(0, 6),
+      diag: matrix.diagnosis || null,
+    };
+  }, [matrix, nodes, rootCfg]);
 
-  useEffect(() => {
-    if (!agentCfg) return undefined;
-    const ctrl = new AbortController();
-    let alive = true;
-    const mins = tw.custom ? null : tw.mins;
-    const longWin = !!tw.custom || (tw.mins || 0) >= 1440;
-    const url = isSelf
-      ? '/api/pingmesh.json' + meshQueryString(mins, tw.custom)
-      : proxyMeshUrl(agent, rootCfg.Port, mins, tw.custom, longWin ? 30 : 0);
-    const timeout = longWin ? 30000 : 12000;
-    getJSON(url, { timeout, signal: ctrl.signal }).then((row) => {
-      if (!alive) return;
-      const cellMap = row.cells || {};
-      // 口径与下方正向卡片集合对齐(仅统计当前节点 Ping 目标)
-      const list = targets.length > 0 ? targets.map((t) => cellMap[t]).filter(Boolean) : Object.values(cellMap);
-      let sum = 0; let bad = 0;
-      list.forEach((c) => {
-        sum += c.avgdelay;
-        if (delayLevel(c.avgdelay, c.loss, c.baseline) >= 3) bad++;
+  const currentCells = (matrix && matrix.rows && matrix.rows[agent] && matrix.rows[agent].cells) || {};
+
+  // 对当前节点的正向目标列表执行过滤 + 排序
+  const targets = useMemo(() => {
+    const q = kw.trim().toLowerCase();
+    let list = rawTargets.filter((t) => {
+      if (q && !(nodeName(rootCfg, t) + ' ' + t).toLowerCase().includes(q)) return false;
+      if (badOnly) {
+        const c = currentCells[t];
+        if (!c || c.points === 0) return false;
+        return delayLevel(c.avgdelay, c.loss, c.baseline) >= 3;
+      }
+      return true;
+    });
+    if (sortBy === 'anomaly') {
+      list = [...list].sort((a, b) => {
+        const ca = currentCells[a]; const cb = currentCells[b];
+        const la = ca ? delayLevel(ca.avgdelay, ca.loss, ca.baseline) : -1;
+        const lb = cb ? delayLevel(cb.avgdelay, cb.loss, cb.baseline) : -1;
+        if (lb !== la) return lb - la;
+        return ((cb && cb.loss) || 0) - ((ca && ca.loss) || 0) || ((cb && cb.avgdelay) || 0) - ((ca && ca.avgdelay) || 0);
       });
-      setStats({ delay: list.length ? fmtMs(sum / list.length) + ' ms' : '-', bad: list.length ? bad : '-' });
-    }).catch(() => {});
-    return () => { alive = false; ctrl.abort(); };
-  }, [agentCfg, tw.range.start, tw.range.end]); // eslint-disable-line react-hooks/exhaustive-deps
+    } else if (sortBy === 'delay') {
+      list = [...list].sort((a, b) => (((currentCells[b] && currentCells[b].avgdelay) || 0) - ((currentCells[a] && currentCells[a].avgdelay) || 0)));
+    }
+    return list;
+  }, [rawTargets, kw, badOnly, sortBy, currentCells, rootCfg]);
+
+  const openChartFor = (srcAddr, dstAddr) => {
+    const sName = nodeName(rootCfg, srcAddr);
+    const dName = nodeName(rootCfg, dstAddr);
+    const sBase = nodeBase(rootCfg, srcAddr);
+    const apiurl = sBase ? `${sBase}/api/ping.json?ip=${dstAddr}` : `/api/ping.json?ip=${dstAddr}`;
+    const dstMember = (rootCfg.Network || {})[dstAddr];
+    const hasRev = !!(dstMember && dstMember.Pingmesh && Array.isArray(dstMember.Ping) && dstMember.Ping.includes(srcAddr));
+    const dBase = nodeBase(rootCfg, dstAddr);
+    const reverseUrl = hasRev ? (dBase ? `${dBase}/api/ping.json?ip=${srcAddr}` : `/api/ping.json?ip=${srcAddr}`) : '';
+    const diagUrl = sBase ? `${sBase}/api/alertdiag.json?target=${encodeURIComponent(dstAddr)}` : `/api/alertdiag.json?target=${encodeURIComponent(dstAddr)}`;
+    setChart({
+      title: `${sName} → ${dName} (${dstAddr})`,
+      apiurl,
+      reverseUrl,
+      reverseTitle: `${dName} → ${sName} (${srcAddr})`,
+      diagUrl,
+      start: tw.range.start,
+      end: tw.range.end,
+    });
+  };
 
   const manualRefresh = useCallback(() => {
     tw.refresh();
-    if (!isSelf && cfgErr) setReloadTick((x) => x + 1);
-  }, [tw, isSelf, cfgErr]);
+    loadFleet(true);
+  }, [tw, loadFleet]);
+
+  const hasFleetAlert = (fleet.bad > 0) || ((fleet.failed || []).length > 0) || (fleet.diag && fleet.diag.bad_cells > 0);
 
   return (
     <>
       <Box sx={{ ...gridCols(4), mb: 2 }}>
-        <StatCard tone="indigo" icon={STAT_ICONS.nodes} value={nodes.length} label="集群探测节点" />
-        <StatCard tone="green" icon={STAT_ICONS.globe} value={agentCfg ? targets.length : '-'} label="当前监测目标" />
-        <StatCard tone="yellow" icon={STAT_ICONS.clock} value={stats.delay} label={`平均延迟 (${tw.label})`} />
-        <StatCard tone="red" icon={STAT_ICONS.warn} value={stats.bad} label={`异常目标 (${tw.label})`} />
+        <StatCard tone="indigo" icon={STAT_ICONS.nodes} value={`${fleet.online} / ${nodes.length}`} label="在线探测节点" />
+        <StatCard tone="green" icon={STAT_ICONS.globe} value={fleet.links} label="全网监测链路" />
+        <StatCard tone="yellow" icon={STAT_ICONS.clock} value={fleet.avg} label={`全网平均延迟 (${tw.label})`} />
+        <StatCard tone={fleet.bad > 0 ? 'red' : 'green'} icon={STAT_ICONS.warn} value={fleet.bad} label={`全网异常链路 (${tw.label})`} />
       </Box>
+
+      {matrix && (
+        <Box sx={{
+          mb: 2, px: 2, py: 1.5, borderRadius: '12px',
+          border: `1px solid ${hasFleetAlert ? '#fecaca' : '#d1fae5'}`,
+          bgcolor: hasFleetAlert ? '#fff5f5' : '#ecfdf5',
+        }}>
+          <Stack direction="row" alignItems="center" gap={1.25} flexWrap="wrap">
+            <Badge tone={hasFleetAlert ? 'red' : 'green'} dot>{hasFleetAlert ? '全网异常速览' : '全网态势正常'}</Badge>
+            <Typography sx={{ fontSize: 13, fontWeight: 700, color: hasFleetAlert ? '#991b1b' : '#065f46' }}>
+              {hasFleetAlert
+                ? (fleet.diag && fleet.diag.bad_cells > 0
+                  ? `${fleet.diag.headline}（覆盖 ${fleet.diag.bad_cells} 条异常链路）`
+                  : `当前窗口检测到 ${fleet.bad} 条异常链路`)
+                : `所有 ${fleet.online} 个在线探测节点、${fleet.links} 条监测链路均处于健康水平`}
+            </Typography>
+            <Box sx={{ flex: 1 }} />
+            <Button size="small" variant="outlined" onClick={() => navigate('/pingmesh.html')}
+              sx={{ py: '3px', px: 1.25, fontSize: 12, bgcolor: '#fff' }}>
+              打开矩阵定位 →
+            </Button>
+          </Stack>
+          {fleet.topBad.length > 0 && (
+            <Stack direction="row" flexWrap="wrap" gap={0.75} sx={{ mt: 1.25 }}>
+              {fleet.topBad.map((b) => (
+                <Chip
+                  key={`${b.from}|${b.to}`}
+                  size="small"
+                  clickable
+                  onClick={() => openChartFor(b.from, b.to)}
+                  label={`${b.fromName} → ${b.toName} · ${fmtMs(b.delay)}ms / ${b.loss.toFixed(1)}%`}
+                  sx={{
+                    bgcolor: '#fff', border: '1px solid #fecaca', color: '#991b1b', fontWeight: 600, fontFamily: mono, fontSize: 11.5,
+                    '&:hover': { bgcolor: '#fef2f2' },
+                  }}
+                />
+              ))}
+            </Stack>
+          )}
+        </Box>
+      )}
 
       <Panel
         title="正向 Ping 监控"
-        sub="点击图表查看历史曲线，支持自定义时间范围"
+        sub="点击任意卡片查看高清曲线、正反向对照与告警规则判定"
         actions={(
           <>
             {loading && <Spinner />}
@@ -109,36 +206,63 @@ export default function Overview({ config: rootCfg }) {
         )}
       >
         <TimeToolbar tw={tw} />
-        <Stack direction="row" flexWrap="wrap" gap={1} sx={{ mb: 2 }}>
+        <Stack direction="row" flexWrap="wrap" gap={1} sx={{ mb: 1.75 }}>
           {nodes.map((n) => {
             const active = n.Addr === agent;
+            const nodeRow = matrix && matrix.rows && matrix.rows[n.Addr];
+            const nodeBadCnt = nodeRow && nodeRow.cells
+              ? Object.entries(nodeRow.cells).filter(([t, c]) => t !== n.Addr && c && c.points > 0 && delayLevel(c.avgdelay, c.loss, c.baseline) >= 3).length
+              : 0;
             return (
-              <Chip key={n.Addr} label={n.Name} clickable onClick={() => setAgent(n.Addr)}
+              <Chip key={n.Addr} label={nodeBadCnt > 0 ? `${n.Name} (${nodeBadCnt})` : n.Name} clickable onClick={() => setAgent(n.Addr)}
                 sx={{
                   height: 30, fontSize: 12.5, borderRadius: 999, '@media (max-width:900px)': { height: 28, fontSize: 12 },
                   ...(active
                     ? { bgcolor: palette.primary, color: '#fff', '&:hover': { bgcolor: palette.primary } }
-                    : { bgcolor: '#fff', border: `1px solid ${palette.border}`, color: palette.text2, '&:hover': { bgcolor: '#fff', borderColor: palette.primary2, color: palette.primary } }),
+                    : nodeBadCnt > 0
+                      ? { bgcolor: '#fef2f2', border: '1px solid #fca5a5', color: '#b91c1c', fontWeight: 600, '&:hover': { bgcolor: '#fee2e2' } }
+                      : { bgcolor: '#fff', border: `1px solid ${palette.border}`, color: palette.text2, '&:hover': { bgcolor: '#fff', borderColor: palette.primary2, color: palette.primary } }),
                 }} />
             );
           })}
         </Stack>
-        {cfgErr && !loading && (
-          <EmptyState icon="⚠️">
-            {cfgErr}
-            <Box sx={{ mt: 1.5 }}><Button size="small" variant="outlined" onClick={() => setReloadTick((x) => x + 1)}>重试连接</Button></Box>
-          </EmptyState>
-        )}
-        {agentCfg && targets.length === 0 && (
+
+        <Stack direction="row" alignItems="center" flexWrap="wrap" gap={1.25} sx={{ mb: 2 }}>
+          <Box component="label" sx={{
+            display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: 12.5, fontWeight: 600,
+            color: badOnly ? '#b91c1c' : palette.text2, cursor: 'pointer', userSelect: 'none',
+            px: 1.25, py: '4px', borderRadius: 2, border: `1px solid ${badOnly ? '#fca5a5' : palette.border}`,
+            bgcolor: badOnly ? '#fef2f2' : '#fff',
+          }}>
+            <Checkbox size="small" checked={badOnly} onChange={(e) => setBadOnly(e.target.checked)} sx={{ p: 0, '& svg': { fontSize: 17 } }} />
+            仅看异常
+          </Box>
+          <ToggleButtonGroup exclusive size="small" value={sortBy} onChange={(_, v) => v && setSortBy(v)}
+            sx={{ '& .MuiToggleButton-root': { py: '4px', px: '10px', fontSize: 12 } }}>
+            <ToggleButton value="anomaly">异常优先</ToggleButton>
+            <ToggleButton value="delay">延迟降序</ToggleButton>
+            <ToggleButton value="default">配置顺序</ToggleButton>
+          </ToggleButtonGroup>
+          <TextField size="small" placeholder="搜索目标名 / IP" value={kw} onChange={(e) => setKw(e.target.value)}
+            sx={{ width: 170, '& .MuiOutlinedInput-input': { py: '5px', px: '9px', fontSize: 12.5 } }} />
+          <Typography sx={{ fontSize: 12, color: palette.text3, ml: 'auto' }}>
+            {agentName} · 显示 {targets.length} / {rawTargets.length} 个目标
+          </Typography>
+        </Stack>
+
+        {rawTargets.length === 0 && (
           <EmptyState icon="📡">当前节点没有配置监测目标，请到「系统配置 - 节点管理」中添加</EmptyState>
         )}
+        {rawTargets.length > 0 && targets.length === 0 && (
+          <EmptyState icon="✅">{badOnly ? `${agentName} 在当前窗口下所有目标均正常` : '没有匹配的目标节点'}</EmptyState>
+        )}
         <Box sx={cardGrid}>
-          {agentCfg && targets.map((t) => {
-            const tname = nodeName(agentCfg, t);
+          {targets.map((t) => {
+            const tname = nodeName(rootCfg, t);
             const apiurl = base ? `${base}/api/ping.json?ip=${t}` : `/api/ping.json?ip=${t}`;
             return (
-              <PingCard key={`${agent}|${t}`} title={`${agentCfg.Name} → ${tname}`} target={t} apiurl={apiurl} range={tw.range}
-                onOpen={() => setChart({ title: `${agentCfg.Name} → ${tname} (${t})`, apiurl, start: tw.range.start, end: tw.range.end })} />
+              <PingCard key={`${agent}|${t}`} title={`${agentName} → ${tname}`} target={t} apiurl={apiurl} range={tw.range}
+                onOpen={() => openChartFor(agent, t)} />
             );
           })}
         </Box>

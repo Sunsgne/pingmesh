@@ -263,6 +263,8 @@ export default function Pingmesh({ config }) {
   const [alertDiag, setAlertDiag] = useState(null);
   const [alertDiagLoading, setAlertDiagLoading] = useState(false);
   const [focusIdx, setFocusIdx] = useState(-1);
+  const [badRowsOnly, setBadRowsOnly] = useState(false);
+  const [nodeFilter, setNodeFilter] = useState('');
 
   const rootRef = useRef(null);
   const wrapRef = useRef(null);
@@ -271,11 +273,11 @@ export default function Pingmesh({ config }) {
   const chartRef = useRef(null);
   chartRef.current = chart;
 
-  const { sources, targets } = useMemo(() => buildTopo(cfg, meshOnly), [cfg, meshOnly]);
+  const { sources: allSources, targets: allTargets } = useMemo(() => buildTopo(cfg, meshOnly), [cfg, meshOnly]);
 
   const loadSeq = useRef(0);
   const loadCtrl = useRef(null);
-  const load = useCallback((q = queryRef.current, { refreshConfig = false } = {}) => {
+  const load = useCallback((q = queryRef.current, { refreshConfig = false, fresh = false } = {}) => {
     const my = ++loadSeq.current;
     if (loadCtrl.current) loadCtrl.current.abort();
     const ctrl = new AbortController();
@@ -287,19 +289,36 @@ export default function Pingmesh({ config }) {
     const cfgPromise = refreshConfig
       ? getJSON('/api/config.json', { signal: ctrl.signal }).then((ncfg) => { cfgRef.current = ncfg; setCfg(ncfg); return ncfg; }, () => cfgRef.current)
       : Promise.resolve(cfgRef.current);
-    cfgPromise.then((c) => {
+    cfgPromise.then(async (c) => {
       if (my !== loadSeq.current || ctrl.signal.aborted) return;
       const srcs = sourceNodes(c);
       if (srcs.length === 0) { setLoading(false); return; }
-      const mins = q.custom ? null : q.mins;
+      const qMins = q.custom ? null : q.mins;
       const longWin = !!q.custom || (q.mins || 0) >= 1440;
-      const qs = meshQueryString(mins, q.custom);
-      // 1 天及以上的窗口聚合较久, 同步给代理层传 t=30 避免被默认 5s 截断
+      const qs = meshQueryString(qMins, q.custom);
       const baseTimeout = ((c.Base && c.Base.Timeout) || 5) * 1000;
-      const timeout = longWin ? Math.max(baseTimeout, 30000) : baseTimeout;
-      const proxySec = longWin ? 30 : 0;
+      const timeout = longWin ? Math.max(baseTimeout, 30000) : Math.max(baseTimeout, 12000);
+      const bffUrl = '/api/mesh/matrix.json' + qs + (fresh ? (qs ? '&fresh=1' : '?fresh=1') : '');
 
-      // 整轮结果先在局部收集并做 150ms 节流合并提交，避免 18 次整表闪烁及新旧窗口混杂
+      // 优先走单一 BFF 聚合端点（1 次 gzip 请求拿全网 N 行 + 服务端根因诊断），失败再优雅降级回旧代理扇出
+      try {
+        const res = await getJSON(bffUrl, { timeout, signal: ctrl.signal });
+        if (my !== loadSeq.current || ctrl.signal.aborted) return;
+        if (res && res.rows) {
+          const nextRows = { ...res.rows };
+          (res.failed || []).forEach((addr) => { nextRows[addr] = { error: true }; });
+          setMeshData(nextRows);
+          if (res.diagnosis) setAlertDiag(res.diagnosis);
+          setRendered(true);
+          setLoading(false);
+          return;
+        }
+      } catch (e) {
+        if (e && e.name === 'AbortError' && ctrl.signal.aborted) return;
+      }
+
+      // 降级路径（兼容旧版后端）
+      const proxySec = longWin ? 30 : 0;
       const nextRows = {};
       let flushTimer = null;
       const flush = () => {
@@ -311,7 +330,7 @@ export default function Pingmesh({ config }) {
       runPool(srcs, 6, async (s) => {
         const url = s.Addr === c.Addr
           ? '/api/pingmesh.json' + qs
-          : proxyMeshUrl(s.Addr, c.Port, mins, q.custom, proxySec);
+          : proxyMeshUrl(s.Addr, c.Port, qMins, q.custom, proxySec);
         let row;
         try {
           row = await getJSON(url, { timeout, signal: ctrl.signal });
@@ -332,8 +351,23 @@ export default function Pingmesh({ config }) {
   const loadRef = useRef(load);
   loadRef.current = load;
 
+  // 支持从「报警记录」带 ?start=...&end=... 跳转到对应历史故障矩阵回溯
   useEffect(() => {
-    load();
+    const sp = new URLSearchParams(window.location.search);
+    const qsStart = sp.get('start');
+    const qsEnd = sp.get('end');
+    const qsFocus = sp.get('node');
+    if (qsFocus) setNodeFilter(qsFocus);
+    if (qsStart && qsEnd) {
+      const s = qsStart.substring(0, 16);
+      const e = qsEnd.substring(0, 16);
+      setSeg('custom');
+      setCr({ start: s.replace(' ', 'T'), end: e.replace(' ', 'T') });
+      setCustom({ start: s, end: e });
+      load({ mins: 15, custom: { start: s, end: e } });
+    } else {
+      load();
+    }
     return () => { if (loadCtrl.current) loadCtrl.current.abort(); };
   }, [load]);
 
@@ -431,21 +465,39 @@ export default function Pingmesh({ config }) {
     }
   };
   const openCell = (src, dst) => {
+    const srcName = nodeName(cfg, src);
+    const dstName = nodeName(cfg, dst);
     const apiurl = src === cfg.Addr
       ? '/api/ping.json?ip=' + dst
       : '/api/proxy.json?g=http://' + src + ':' + cfg.Port + '/api/ping.json?ip=' + dst;
-    setChart({ title: nodeName(cfg, src) + ' → ' + nodeName(cfg, dst) + ' (' + dst + ')', apiurl });
+    const dstMember = (cfg.Network || {})[dst];
+    const hasRev = !!(dstMember && dstMember.Pingmesh && Array.isArray(dstMember.Ping) && dstMember.Ping.includes(src));
+    const reverseUrl = hasRev
+      ? (dst === cfg.Addr ? '/api/ping.json?ip=' + src : '/api/proxy.json?g=http://' + dst + ':' + cfg.Port + '/api/ping.json?ip=' + src)
+      : '';
+    const diagUrl = src === cfg.Addr
+      ? '/api/alertdiag.json?target=' + encodeURIComponent(dst)
+      : '/api/proxy.json?g=http://' + src + ':' + cfg.Port + '/api/alertdiag.json?target=' + encodeURIComponent(dst);
+    setChart({
+      title: `${srcName} → ${dstName} (${dst})`,
+      apiurl,
+      reverseUrl,
+      reverseTitle: `${dstName} → ${srcName} (${src})`,
+      diagUrl,
+      start: custom ? custom.start : undefined,
+      end: custom ? custom.end : undefined,
+    });
   };
 
-  // 基于当前窗口矩阵数据零延迟做全矩阵交叉故障点定位
+  // 基于当前窗口矩阵数据零延迟做全矩阵交叉故障点定位（始终在全量矩阵上计算，避免过滤影响交叉反证）
   const windowDiag = useMemo(() => {
-    if (!rendered || sources.length === 0) return null;
+    if (!rendered || allSources.length === 0) return null;
     const cells = [];
-    for (const s of sources) {
+    for (const s of allSources) {
       const row = meshData[s.Addr];
       if (!row || row.error || !row.cells) continue;
       const monitored = ((cfg.Network || {})[s.Addr] || {}).Ping || [];
-      for (const t of targets) {
+      for (const t of allTargets) {
         if (t === s.Addr || monitored.indexOf(t) < 0) continue;
         const c = row.cells[t];
         if (!c || c.points === 0) continue;
@@ -458,7 +510,44 @@ export default function Pingmesh({ config }) {
     }
     if (cells.length === 0) return null;
     return diagnoseMatrixCells(cells);
-  }, [rendered, sources, targets, meshData, cfg]);
+  }, [rendered, allSources, allTargets, meshData, cfg]);
+
+  // 过滤后真正渲染的行列（支持关键词筛选与「仅异常行列」）
+  const { sources, targets } = useMemo(() => {
+    let srcs = allSources;
+    let tgts = allTargets;
+    const kw = nodeFilter.trim().toLowerCase();
+    if (kw) {
+      srcs = srcs.filter((s) => (s.Name + ' ' + s.Addr + ' ' + (s.Group || '')).toLowerCase().includes(kw));
+      tgts = tgts.filter((t) => {
+        const m = (cfg.Network || {})[t] || {};
+        return (nodeName(cfg, t) + ' ' + t + ' ' + (m.Group || '')).toLowerCase().includes(kw);
+      });
+      // 若只命中源或目标其中一侧，另一侧保留全部便于看完整出入向
+      if (srcs.length === 0 && tgts.length > 0) srcs = allSources;
+      if (tgts.length === 0 && srcs.length > 0) tgts = allTargets;
+    }
+    if (badRowsOnly && rendered) {
+      const badS = new Set();
+      const badT = new Set();
+      for (const s of srcs) {
+        const row = meshData[s.Addr];
+        if (row && row.error) { badS.add(s.Addr); continue; }
+        if (!row || !row.cells) continue;
+        for (const t of tgts) {
+          if (t === s.Addr) continue;
+          const c = row.cells[t];
+          if (c && c.points > 0 && delayLevel(c.avgdelay, c.loss, c.baseline) >= 3) {
+            badS.add(s.Addr);
+            badT.add(t);
+          }
+        }
+      }
+      srcs = srcs.filter((s) => badS.has(s.Addr));
+      tgts = tgts.filter((t) => badT.has(t));
+    }
+    return { sources: srcs, targets: tgts };
+  }, [allSources, allTargets, nodeFilter, badRowsOnly, rendered, meshData, cfg]);
 
   const activeDiag = diagMode === 'alert' ? alertDiag : windowDiag;
   const activeSuspect = activeDiag && activeDiag.suspects && focusIdx >= 0 && focusIdx < activeDiag.suspects.length
@@ -558,7 +647,7 @@ export default function Pingmesh({ config }) {
               <Switch checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} disableRipple sx={switchSx} />
               自动刷新
             </Box>
-            <Button size="small" variant="outlined" sx={btnSx} onClick={() => load(queryRef.current, { refreshConfig: true })}>刷新</Button>
+            <Button size="small" variant="outlined" sx={btnSx} onClick={() => load(queryRef.current, { refreshConfig: true, fresh: true })}>刷新</Button>
             <Button size="small" variant="outlined" sx={btnSx} title="投屏到监控大屏, ESC 退出" onClick={toggleFs}>
               {isFs ? '✖ 退出全屏' : '⛶ 全屏'}
             </Button>
@@ -597,6 +686,21 @@ export default function Pingmesh({ config }) {
               sx={{ p: 0, color: '#767676', '&.Mui-checked': { color: palette.primary }, '& svg': { fontSize: 18 } }} />
             <span>仅节点 Mesh</span>
           </Box>
+          <Box component="label" title="仅显示存在异常格的源行与目标列，大矩阵排障更聚焦" sx={{
+            display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: 12.5, fontWeight: 600,
+            color: badRowsOnly ? '#b91c1c' : palette.text2,
+            cursor: 'pointer', userSelect: 'none', p: '5px 10px', borderRadius: 2,
+            border: `1px solid ${badRowsOnly ? '#fca5a5' : palette.border}`,
+            bgcolor: badRowsOnly ? '#fef2f2' : '#fff',
+            '&:hover': { borderColor: '#fca5a5', color: '#b91c1c' },
+          }}>
+            <Checkbox checked={badRowsOnly} onChange={(e) => setBadRowsOnly(e.target.checked)} disableRipple size="small"
+              sx={{ p: 0, color: '#767676', '&.Mui-checked': { color: '#ef4444' }, '& svg': { fontSize: 18 } }} />
+            <span>仅异常行列</span>
+          </Box>
+          <TextField size="small" placeholder="筛选节点名/IP/分组" value={nodeFilter}
+            onChange={(e) => setNodeFilter(e.target.value)}
+            sx={{ width: 156, '& .MuiOutlinedInput-input': { py: '5.5px', px: '9px', fontSize: 12.5 } }} />
           <Box sx={{ flex: '1 1 12px' }} />
           <Typography component="span" sx={{ color: palette.text3, fontSize: 11.5 }}>{fitHint}</Typography>
         </ToolbarBox>

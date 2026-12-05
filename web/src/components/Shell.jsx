@@ -1,4 +1,4 @@
-import { useState } from 'react';
+import { useEffect, useState } from 'react';
 import {
   AppBar, Avatar, Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, Drawer, IconButton,
   List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery,
@@ -10,12 +10,13 @@ import CloseIcon from '@mui/icons-material/Close';
 import MenuIcon from '@mui/icons-material/Menu';
 import { NAV_ICONS } from './icons';
 import { useToast } from './Feedback';
-import { loadPref, postForm, savePref } from '../api';
+import { getJSON, loadPref, postForm, savePref } from '../api';
 import { mono, palette } from '../theme';
 
 const DRAWER = 232;
 const RAIL = 72;
 const fadeIn = keyframes`from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}`;
+const pulseDot = keyframes`0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55)}60%{box-shadow:0 0 0 6px rgba(239,68,68,0)}`;
 
 const NAV = [
   { group: '监控' },
@@ -147,11 +148,39 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
   const [menu, setMenu] = useState(null);
   const [pwOpen, setPwOpen] = useState(false);
   const [collapsed, setCollapsed] = useState(() => loadPref('sp-nav-collapsed', false) === true);
+  const [health, setHealth] = useState(null);
   const isAdmin = user.role === 'admin';
   const rail = !compact && collapsed;
   const navW = rail ? RAIL : DRAWER;
   const toggleRail = () => setCollapsed((c) => { savePref('sp-nav-collapsed', !c); return !c; });
   const syncTime = config.Mode && config.Mode.Type === 'cloud' ? `云端配置 · 最后同步 ${config.Mode.LastSuccTime || '-'}` : '';
+
+  // 顶栏全局健康状态指示器：每 30 秒轻量拉取全网诊断快照（页面切后台时暂停）
+  useEffect(() => {
+    let alive = true;
+    const poll = () => {
+      if (document.hidden) return;
+      getJSON('/api/matrix/diagnose.json', { timeout: 8000 })
+        .then((res) => { if (alive && res && res.diagnosis) setHealth(res.diagnosis); })
+        .catch(() => {});
+    };
+    poll();
+    const t = setInterval(poll, 30000);
+    return () => { alive = false; clearInterval(t); };
+  }, []);
+
+  const healthBad = health && (health.bad_cells > 0 || (health.unreachable_probes || []).length > 0);
+  const healthCount = health ? ((health.suspects || []).length || health.bad_cells || (health.unreachable_probes || []).length) : 0;
+  const healthTip = !health
+    ? '正在获取全网健康状态'
+    : healthBad
+      ? `${health.headline || '检测到网络异常'}（异常链路 ${health.bad_cells}/${health.total_cells}）· 点击进入矩阵定位`
+      : `全网正常（${health.total_cells} 条监测链路）· 点击查看 Pingmesh 矩阵`;
+  const goHealth = () => {
+    const href = healthBad ? '/pingmesh.html' : '/pingmesh.html';
+    if (onRoute) onRoute(href);
+    else window.location.href = href;
+  };
 
   const logout = () => {
     fetch('/api/logout.json', { credentials: 'same-origin' }).finally(() => { window.location.href = '/login.html'; });
@@ -182,6 +211,28 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
             <Typography component="div" sx={{ fontSize: compact ? 15 : 16, fontWeight: 600, whiteSpace: 'nowrap' }}>{title}</Typography>
             <Box sx={{ flex: 1 }} />
             {!compact && syncTime && <Typography sx={{ color: palette.text3, fontSize: 12 }}>{syncTime}</Typography>}
+            {health && (
+              <Tooltip title={healthTip} arrow>
+                <ButtonBase onClick={goHealth} aria-label="全网健康状态" sx={{
+                  display: 'inline-flex', alignItems: 'center', gap: 0.75, borderRadius: 999,
+                  px: compact ? 1.1 : 1.5, py: '5px', fontSize: 12, fontWeight: 700, whiteSpace: 'nowrap',
+                  border: `1px solid ${healthBad ? '#fecaca' : '#bbf7d0'}`,
+                  bgcolor: healthBad ? '#fef2f2' : '#ecfdf5',
+                  color: healthBad ? '#b91c1c' : '#047857',
+                  transition: 'all .15s',
+                  '&:hover': { filter: 'brightness(0.97)' },
+                }}>
+                  <Box component="span" sx={{
+                    width: 8, height: 8, borderRadius: '50%', flex: 'none',
+                    bgcolor: healthBad ? '#ef4444' : '#10b981',
+                    animation: healthBad ? `${pulseDot} 1.6s infinite` : 'none',
+                  }} />
+                  {healthBad
+                    ? (compact ? `${healthCount} 故障` : `${healthCount} 处故障 · 定位`)
+                    : (compact ? '正常' : '全网正常')}
+                </ButtonBase>
+              </Tooltip>
+            )}
             <Box title="当前节点" sx={{
               display: { xs: 'none', sm: 'inline-flex' }, alignItems: 'center', gap: 0.75, bgcolor: palette.primarySoft, color: palette.primary,
               borderRadius: 999, px: 1.5, py: '5px', fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', maxWidth: compact ? 160 : 'none', overflow: 'hidden',

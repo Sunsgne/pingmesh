@@ -62,7 +62,23 @@ export default function BasicTab({ form, setF, toast }) {
         <Input isMono value={form.authiplist} onChange={(v) => setF('authiplist', v)} placeholder="为空则只允许登录用户访问" />
       </Field>
       <Field sx={{ ...full, mb: 0 }} label="探测参数 — 全局默认（毫秒级，可在「节点管理」按链路单独覆盖）" labelStyle={{ fontSize: 14 }}
-        hint="包间隔不变；系统每 10 秒汇总入库一次。Pingcount 为每分钟总包数（当前 67ms 间隔约每 10 秒 136 包）。每分钟总时长 = 间隔 × 包数 ≤ 60 秒" />
+        hint="系统每 10 秒汇总入库一次。以下预设可一键配置每分钟发包密度（间隔 × 包数 ≤ 60 秒）">
+        <Box sx={{ display: 'flex', flexWrap: 'wrap', gap: 1, mt: 0.75, mb: 0.5 }}>
+          {[
+            ['高频精测 15pps (推荐)', '67', '820', '2000', '56'],
+            ['标准均衡 2pps', '500', '100', '3000', '56'],
+            ['轻量低载 1pps', '1000', '50', '3000', '56'],
+          ].map(([lbl, iv, cnt, to, sz]) => (
+            <Btn key={lbl} sm onClick={() => {
+              setF('pinginterval', iv);
+              setF('pingcount', cnt);
+              setF('pingtimeout', to);
+              setF('pingsize', sz);
+              toast(`已套用「${lbl}」，记得点击「保存配置」`, 'ok');
+            }}>{lbl}</Btn>
+          ))}
+        </Box>
+      </Field>
       {num('pinginterval', '探测间隔 (毫秒)', { min: 10, max: 60000 }, '相邻两个探测包之间的间隔')}
       {num('pingcount', '每轮包数', { min: 1, max: 1000 }, '每分钟向每个目标发送的总探测包数（每 10 秒汇总一次）')}
       {num('pingtimeout', '单包超时 (毫秒)', { min: 50, max: 10000 }, '超过该时间未收到应答按丢包计')}

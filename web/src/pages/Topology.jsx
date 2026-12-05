@@ -86,6 +86,7 @@ export default function Topology({ config: cfg }) {
   const empty = model.count === 0;
   const [state, setState] = useState(() => initialState(model));
   const [status, setStatus] = useState({});
+  const [topoDiag, setTopoDiag] = useState(null);
   const [sound, setSound] = useState(true);
   const soundRef = useRef(sound);
   soundRef.current = sound;
@@ -103,7 +104,7 @@ export default function Topology({ config: cfg }) {
     });
   };
 
-  /* ----- 探测节点状态: 每个探测节点的 topology.json(所选时间窗口), 并发限流 + 取消 ----- */
+  /* ----- 探测节点状态: 优先走单一 BFF /api/mesh/topology.json（实时模式零扇出复用主节点缓存），失败再降级逐节点拉取 ----- */
   useEffect(() => {
     if (empty) return undefined;
     const ctrl = new AbortController();
@@ -112,19 +113,44 @@ export default function Topology({ config: cfg }) {
     sources.forEach((a) => { init[a] = { st: 'pending' }; });
     setStatus(init);
     const range = tw.range;
-    const timeout = Math.max(((cfg.Base || {}).Timeout || 5) * 1000, 10000);
-    runPool(sources, 6, async (addr) => {
-      const url = addr === cfg.Addr ? '/api/topology.json' + rangeQueryString(range) : proxyTopologyUrl(addr, cfg.Port, range);
+    const isCustomOrHistory = !!tw.custom;
+    const qs = isCustomOrHistory ? rangeQueryString(range) : '';
+    const timeout = Math.max(((cfg.Base || {}).Timeout || 5) * 1000, 12000);
+
+    (async () => {
       try {
-        const data = await getJSON(url, { timeout, signal: ctrl.signal });
-        if (alive) setStatus((s) => ({ ...s, [addr]: { st: 'ok', data } }));
+        const res = await getJSON('/api/mesh/topology.json' + qs, { timeout, signal: ctrl.signal });
+        if (!alive || ctrl.signal.aborted) return;
+        if (res && res.links) {
+          const failedSet = new Set(res.failed || []);
+          const next = {};
+          sources.forEach((a) => {
+            if (failedSet.has(a)) next[a] = { st: 'fail' };
+            else if (res.links[a]) next[a] = { st: 'ok', data: res.links[a] };
+            else next[a] = { st: 'fail' };
+          });
+          setStatus(next);
+          if (res.diagnosis) setTopoDiag(res.diagnosis);
+          return;
+        }
       } catch (e) {
         if (!alive || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
-        setStatus((s) => ({ ...s, [addr]: { st: 'fail' } }));
       }
-    }, { signal: ctrl.signal });
+
+      // 降级路径（兼容旧版本后端）
+      runPool(sources, 6, async (addr) => {
+        const url = addr === cfg.Addr ? '/api/topology.json' + rangeQueryString(range) : proxyTopologyUrl(addr, cfg.Port, range);
+        try {
+          const data = await getJSON(url, { timeout, signal: ctrl.signal });
+          if (alive) setStatus((s) => ({ ...s, [addr]: { st: 'ok', data } }));
+        } catch (e) {
+          if (!alive || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
+          setStatus((s) => ({ ...s, [addr]: { st: 'fail' } }));
+        }
+      }, { signal: ctrl.signal });
+    })();
     return () => { alive = false; ctrl.abort(); };
-  }, [tw.range]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tw.range, tw.custom]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 自动刷新链路状态(只重新拉数据, 不整页重载, 诊断弹窗和筛选保持不变)
   useEffect(() => {
@@ -268,21 +294,62 @@ export default function Topology({ config: cfg }) {
       </Panel>
 
       <Box sx={{ minWidth: 0 }}>
-        <Panel title="节点状态" sub={empty ? '' : sources.length + ' 个探测节点'} sx={{ mb: 2 }}
-          bodySx={{ p: '8px 0', maxHeight: 430, overflowY: 'auto' }}>
+        {topoDiag && (
+          <Panel
+            title={<>矩阵定位 {topoDiag.bad_cells > 0 ? <Badge tone="red">{(topoDiag.suspects || []).length} 处</Badge> : <Badge tone="green">正常</Badge>}</>}
+            sub={topoDiag.bad_cells > 0 ? '点击嫌疑节点聚焦一跳拓扑' : `${topoDiag.total_cells} 条监测链路均正常`}
+            sx={{ mb: 2 }}
+            bodySx={{ p: topoDiag.bad_cells > 0 ? '10px 12px' : '12px 16px' }}
+          >
+            {topoDiag.bad_cells > 0 && (topoDiag.suspects || []).length > 0 ? (
+              <Stack gap={1}>
+                {topoDiag.suspects.slice(0, 5).map((s, idx) => {
+                  const targetAddr = s.ip || '';
+                  const focused = !!targetAddr && state.qAddr === targetAddr;
+                  const title = s.kind.startsWith('node_') ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`;
+                  return (
+                    <Box key={idx} onClick={() => targetAddr && update({ view: 'all', qAddr: focused ? '' : targetAddr })}
+                      sx={{
+                        p: '8px 10px', borderRadius: '8px', cursor: targetAddr ? 'pointer' : 'default',
+                        bgcolor: focused ? '#fef2f2' : '#fff5f5',
+                        border: `1px solid ${focused ? '#ef4444' : '#fecaca'}`,
+                        transition: 'all .12s', '&:hover': { borderColor: '#ef4444' },
+                      }}>
+                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mb: 0.4, flexWrap: 'wrap' }}>
+                        <Badge tone={s.kind.startsWith('node_') || s.kind === 'link_bi' ? 'red' : 'yellow'}>{s.kind_label}</Badge>
+                        <Box component="b" sx={{ fontSize: 12.5 }}>{title}</Box>
+                      </Box>
+                      <Box sx={{ fontSize: 11.5, color: palette.text2, lineHeight: 1.4 }}>{s.evidence}</Box>
+                    </Box>
+                  );
+                })}
+              </Stack>
+            ) : (
+              <Box sx={{ fontSize: 12.5, color: '#047857' }}>当前拓扑下无告警链路。</Box>
+            )}
+          </Panel>
+        )}
+
+        <Panel title="节点状态" sub={empty ? '' : `${sources.length} 个探测节点 · 点击聚焦`} sx={{ mb: 2 }}
+          bodySx={{ p: '8px 0', maxHeight: 380, overflowY: 'auto' }}>
           <Box component="table" sx={{
             width: '100%', borderCollapse: 'collapse', fontSize: 13.5, lineHeight: 'normal',
-            '& td': { p: '11px 16px', borderBottom: '1px solid #f1f5f9', verticalAlign: 'middle' },
+            '& td': { p: '10px 16px', borderBottom: '1px solid #f1f5f9', verticalAlign: 'middle' },
+            '& tr': { cursor: 'pointer' },
             '& tr:hover': { background: '#f8fafc' },
             '& tr:last-child td': { borderBottom: 'none' },
           }}>
             <tbody>
               {!empty && sources.map((addr) => {
                 const s = status[addr] || { st: 'pending' };
+                const focused = state.qAddr === addr;
                 return (
-                  <tr key={addr}>
+                  <tr key={addr} onClick={() => update({ view: 'all', qAddr: focused ? '' : addr })}
+                    style={focused ? { background: '#eef2ff' } : undefined}>
                     <td>
-                      {model.nodes[addr].name}<br />
+                      <Box component="span" sx={{ fontWeight: focused ? 700 : 500, color: focused ? palette.primary : 'inherit' }}>
+                        {model.nodes[addr].name}
+                      </Box><br />
                       <Mono sx={{ fontSize: 11, color: palette.text3 }}>{addr}</Mono>
                     </td>
                     <Box component="td" sx={{ textAlign: 'right' }}>
