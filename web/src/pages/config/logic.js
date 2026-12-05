@@ -264,6 +264,51 @@ export function probeSummary(t) {
   return (t.pint || '默') + 'ms×' + (t.pcnt || '默') + ' / ' + (t.ptimeout || '默') + 'ms / ' + (t.psize || '默') + 'B';
 }
 
+// 采样周期(秒): 与后端 g.ProbeCycleSec 保持一致, 每 10 秒入库 1 个采样点。
+export const PROBE_CYCLE_SEC = 10;
+
+// 窗口秒数 → 分钟(四舍五入, 仅用于展示/友好输入)
+export const secToMin = (sec) => {
+  const s = parseInt(sec, 10);
+  if (!(s > 0)) return '';
+  return String(Math.round(s / 60));
+};
+// 分钟 → 秒(写回存储)
+export const minToSec = (min) => {
+  const m = parseFloat(min);
+  if (!(m > 0)) return '';
+  return String(Math.round(m * 60));
+};
+// 窗口内最多能累计多少个采样点
+export const maxOcc = (sec) => {
+  const s = parseInt(sec, 10);
+  return s > 0 ? Math.floor(s / PROBE_CYCLE_SEC) : 0;
+};
+// 告警规则一句话解释(界面统一文案, 与后端判定逻辑一致)
+export function ruleSentence({ delay, loss, jitter, sec, num } = {}) {
+  const min = secToMin(sec) || '?';
+  const conds = [];
+  if (delay && Number(delay) > 0) conds.push('延迟>' + delay + 'ms');
+  if (loss !== '' && loss != null && Number(loss) >= 0 && Number(loss) <= 100) conds.push('丢包>' + loss + '%');
+  if (jitter && Number(jitter) > 0) conds.push('抖动>' + jitter + 'ms');
+  const cond = conds.length ? conds.join(' 或 ') : '任一指标超标';
+  const n = num && Number(num) > 0 ? num : '1';
+  return '最近 ' + min + ' 分钟内, ' + cond + ' 的采样点累计达到 ' + n + ' 个即告警（每 ' + PROBE_CYCLE_SEC + ' 秒采样 1 次）';
+}
+// 校验单条规则, 返回错误文案或 null(与后端 saveconfig 校验口径一致)
+export function ruleError(name, sec, num) {
+  const s = parseInt(sec, 10);
+  const n = parseInt(num, 10);
+  if (!(s > 0)) return name + ' 的判定窗口必须大于 0';
+  if (!(n > 0)) return name + ' 的触发次数必须大于 0';
+  const cap = Math.floor(s / PROBE_CYCLE_SEC);
+  if (n > cap) {
+    return name + ' 的告警规则无效: 窗口 ' + secToMin(sec) + ' 分钟最多只有 ' + cap +
+      ' 个采样点(每 ' + PROBE_CYCLE_SEC + ' 秒 1 个), 装不下 ' + n + ' 次。请增大窗口或减小触发次数';
+  }
+  return null;
+}
+
 // 节点弹窗「确定」: 返回错误文本或 null; 成功时已写入工作副本
 export function saveNode(cfg, editingAddr, d, groups, watchers) {
   const name = trim(d.name);
@@ -292,12 +337,8 @@ export function saveNode(cfg, editingAddr, d, groups, watchers) {
       const r = rows[i];
       if (!r.on) continue;
       const entry = topoEntry(r.addr, nodeName(cfg, r.addr), r);
-      const sec = parseInt(entry.Thdchecksec, 10);
-      const num = parseInt(entry.Thdoccnum, 10);
-      if (num > 0 && Math.floor(sec / 60) < num) {
-        return nodeName(cfg, r.addr) + ' 的告警规则无效: 检测窗口是"判定告警时回看多久的数据"(数据每分钟1个点), ' +
-          sec + ' 秒装不下 ' + num + ' 个异常分钟。建议: 窗口 900 / 次数 3(15分钟内3个异常分钟告警); 若想调高探测频率, 请改「探测参数」里的探测间隔';
-      }
+      const rerr = ruleError(nodeName(cfg, r.addr), entry.Thdchecksec, entry.Thdoccnum);
+      if (rerr) return rerr;
       ping.push(r.addr);
       topo.push(entry);
     }
