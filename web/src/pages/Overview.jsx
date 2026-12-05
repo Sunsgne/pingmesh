@@ -5,9 +5,7 @@ import { STAT_ICONS } from '../components/icons';
 import { cardGrid, gridCols, PingCard } from '../components/PingCard';
 import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
 import PingChartDialog from '../components/PingChartDialog';
-import HealthRadar from '../components/HealthRadar';
 import { delayLevel, fmtMs, getJSON, meshQueryString, nodeBase, nodeName, sourceNodes } from '../api';
-import { buildRadarModel } from '../radar';
 import { useApp } from '../boot';
 import { mono, palette } from '../theme';
 
@@ -91,11 +89,6 @@ export default function Overview({ config: rootCfg }) {
     };
   }, [matrix, nodes, rootCfg]);
 
-  const radar = useMemo(
-    () => (matrix && matrix.rows ? buildRadarModel(rootCfg, matrix.rows, nodes) : null),
-    [matrix, nodes, rootCfg],
-  );
-
   const currentCells = (matrix && matrix.rows && matrix.rows[agent] && matrix.rows[agent].cells) || {};
 
   // 对当前节点的正向目标列表执行过滤 + 排序
@@ -161,52 +154,70 @@ export default function Overview({ config: rootCfg }) {
         <StatCard tone={fleet.bad > 0 ? 'red' : 'green'} icon={STAT_ICONS.warn} value={fleet.bad} label={`全网异常链路 (${tw.label})`} />
       </Box>
 
-      {matrix && radar && (
+      {matrix && (
         <Box sx={{
-          mb: 2, borderRadius: '16px', overflow: 'hidden',
-          background: 'radial-gradient(130% 120% at 25% 0%, #0f1b38 0%, #0a1222 60%, #070d1c 100%)',
-          border: '1px solid #16233f', boxShadow: '0 16px 44px rgba(7,13,28,.35)',
-          display: 'grid', gridTemplateColumns: '360px 1fr', alignItems: 'stretch',
-          '@media (max-width:860px)': { gridTemplateColumns: '1fr' },
+          mb: 2, borderRadius: '14px', overflow: 'hidden',
+          border: `1px solid ${hasFleetAlert ? '#fecaca' : palette.border}`,
+          bgcolor: hasFleetAlert ? '#fffafa' : '#fff',
+          boxShadow: '0 2px 10px rgba(15,23,42,.04)',
         }}>
-          <Box sx={{ p: '14px 10px', borderRight: '1px solid #16233f', '@media (max-width:860px)': { borderRight: 'none', borderBottom: '1px solid #16233f' } }}>
-            <HealthRadar cfg={rootCfg} blips={radar.blips} arcs={radar.arcs} stats={radar.stats}
-              onPick={(addr) => setAgent(addr)} activeAddr={agent} height={300} dense />
-          </Box>
-          <Box sx={{ p: '18px 20px', display: 'flex', flexDirection: 'column', minWidth: 0 }}>
-            <Stack direction="row" alignItems="center" gap={1.25} flexWrap="wrap">
-              <Box component="span" sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: hasFleetAlert ? '#f43f5e' : '#34d399', boxShadow: `0 0 8px ${hasFleetAlert ? '#f43f5e' : '#34d399'}` }} />
-              <Typography sx={{ fontSize: 14, fontWeight: 700, color: hasFleetAlert ? '#fb7185' : '#5eead4' }}>
-                {hasFleetAlert ? '全网异常速览' : '全网态势正常'}
-              </Typography>
-              <Box sx={{ flex: 1 }} />
-              <Button size="small" variant="text" onClick={() => navigate('/pingmesh.html')}
-                sx={{ py: '3px', px: 1.25, fontSize: 12, color: '#a5b4fc', '&:hover': { color: '#c7d2fe', bgcolor: 'rgba(255,255,255,.06)' } }}>
-                打开矩阵定位 →
-              </Button>
-            </Stack>
-            <Typography sx={{ fontSize: 13, color: '#cbd5e1', mt: 1, lineHeight: 1.5 }}>
+          <Box sx={{
+            display: 'flex', alignItems: 'center', gap: 1.25, px: 2.25, py: 1.5, flexWrap: 'wrap',
+            borderBottom: `1px solid ${hasFleetAlert ? '#fde2e2' : palette.border}`,
+            bgcolor: hasFleetAlert ? '#fff1f1' : palette.bg,
+          }}>
+            <Box component="span" sx={{ width: 9, height: 9, borderRadius: '50%', bgcolor: hasFleetAlert ? '#ef4444' : '#10b981' }} />
+            <Typography sx={{ fontSize: 14, fontWeight: 800, color: hasFleetAlert ? '#b91c1c' : '#047857' }}>
+              {hasFleetAlert ? '故障定位' : '全网态势正常'}
+            </Typography>
+            <Typography sx={{ fontSize: 12.5, color: palette.text2 }}>
               {hasFleetAlert
                 ? (fleet.diag && fleet.diag.bad_cells > 0
-                  ? `${fleet.diag.headline}（覆盖 ${fleet.diag.bad_cells} 条异常链路）`
+                  ? `${fleet.diag.headline} · 覆盖 ${fleet.diag.bad_cells} 条异常链路`
                   : `当前窗口检测到 ${fleet.bad} 条异常链路`)
-                : `所有 ${fleet.online} 个在线探测节点、${fleet.links} 条监测链路均处于健康水平`}
+                : `${fleet.online} 个在线探测节点 · ${fleet.links} 条监测链路均健康`}
             </Typography>
+            <Box sx={{ flex: 1 }} />
+            <Button size="small" variant="text" onClick={() => navigate('/pingmesh.html')}
+              sx={{ py: '3px', px: 1.25, fontSize: 12, color: palette.primary, '&:hover': { color: palette.primary, bgcolor: 'rgba(79,70,229,.06)' } }}>
+              打开矩阵定位 →
+            </Button>
+          </Box>
+          {hasFleetAlert && (fleet.diag && fleet.diag.suspects && fleet.diag.suspects.length > 0) && (
+            <Box sx={{ px: 2.25, pt: 1.5, display: 'grid', gap: 1, gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>
+              {fleet.diag.suspects.slice(0, 4).map((s, i) => (
+                <Box key={`${s.kind}|${s.node}|${s.peer || ''}|${i}`}
+                  sx={{ p: '9px 11px', borderRadius: '8px', border: '1px solid #fecaca', bgcolor: '#fff' }}>
+                  <Stack direction="row" alignItems="center" gap={0.75} flexWrap="wrap">
+                    <Chip size="small" label={s.kind_label}
+                      sx={{ height: 20, fontSize: 11, bgcolor: '#fef2f2', border: '1px solid #fca5a5', color: '#b91c1c', fontWeight: 700 }} />
+                    <Typography component="span" sx={{ fontWeight: 800, fontSize: 13, color: palette.text }}>
+                      {s.kind.startsWith('node_') ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`}
+                    </Typography>
+                    <Box sx={{ flex: 1 }} />
+                    <Typography component="span" sx={{ fontSize: 11, color: palette.text3, fontFamily: mono }}>{s.confidence}%</Typography>
+                  </Stack>
+                  <Typography sx={{ fontSize: 11.5, color: palette.text2, mt: 0.5, lineHeight: 1.45 }}>{s.evidence}</Typography>
+                </Box>
+              ))}
+            </Box>
+          )}
+          <Box sx={{ px: 2.25, py: 1.5 }}>
             {fleet.topBad.length > 0 ? (
               <>
-                <Typography sx={{ fontSize: 11, color: '#64748b', fontWeight: 700, letterSpacing: '.06em', mt: 2, mb: 1 }}>最痛的链路（点击看曲线）</Typography>
+                <Typography sx={{ fontSize: 11, color: palette.text3, fontWeight: 700, letterSpacing: '.06em', mb: 1 }}>最痛的链路（点击看曲线）</Typography>
                 <Stack direction="row" flexWrap="wrap" gap={0.75}>
                   {fleet.topBad.map((b) => (
                     <Chip key={`${b.from}|${b.to}`} size="small" clickable onClick={() => openChartFor(b.from, b.to)}
                       label={`${b.fromName} → ${b.toName} · ${fmtMs(b.delay)}ms / ${b.loss.toFixed(1)}%`}
-                      sx={{ bgcolor: 'rgba(244,63,94,.12)', border: '1px solid rgba(244,63,94,.4)', color: '#fecaca', fontWeight: 600, fontFamily: mono, fontSize: 11.5, '&:hover': { bgcolor: 'rgba(244,63,94,.22)' } }} />
+                      sx={{ bgcolor: '#fef2f2', border: '1px solid #fca5a5', color: '#b91c1c', fontWeight: 600, fontFamily: mono, fontSize: 11.5, '&:hover': { bgcolor: '#fee2e2' } }} />
                   ))}
                 </Stack>
               </>
             ) : (
-              <Box sx={{ flex: 1, display: 'flex', alignItems: 'center', mt: 1 }}>
-                <Typography sx={{ fontSize: 12.5, color: '#64748b' }}>声呐持续扫描全网链路，发现异常会立刻在雷达上脉冲高亮。点击任意血条可直接查看该节点的正向监控。</Typography>
-              </Box>
+              <Typography sx={{ fontSize: 12.5, color: palette.text3 }}>
+                全网链路健康。切换到矩阵的「基线漂移雷达(Δms)」口径可提前看到偏离自身常态的链路。
+              </Typography>
             )}
           </Box>
         </Box>
