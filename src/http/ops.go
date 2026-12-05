@@ -281,6 +281,16 @@ func configOpsRoutes() {
 		})
 	})
 
+	// 全网矩阵实时故障点定位：基于全矩阵交叉反证 + 迭代集合覆盖，精准识别节点双向/出向/入向/多点/孤立链路故障
+	http.HandleFunc("/api/matrix/diagnose.json", func(w http.ResponseWriter, r *http.Request) {
+		if !AuthData(r) {
+			deny(w)
+			return
+		}
+		diag := funcs.CurrentMatrixDiagnosis()
+		renderOk(w, map[string]interface{}{"diagnosis": diag})
+	})
+
 	// ASN 查询: 基于 RIPE NCC(权威 RIR)的 RIPEstat 接口, 24h 内存缓存
 	http.HandleFunc("/api/asn.json", func(w http.ResponseWriter, r *http.Request) {
 		if !AuthData(r) {

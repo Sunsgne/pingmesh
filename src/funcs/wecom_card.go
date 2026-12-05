@@ -112,9 +112,12 @@ func wecomLevel(m alertMsg, f map[string]string) string {
 		return "恢复 (OK)"
 	case "digest":
 		if strings.HasPrefix(m.Link, "节点 ") {
-			return "重要 (MAJOR) · 节点"
+			return "重要 (MAJOR) · 矩阵定位节点"
 		}
-		return "重要 (MAJOR) · 点对"
+		if strings.HasPrefix(m.Link, "探针离线") {
+			return "重要 (MAJOR) · 探针离线"
+		}
+		return "重要 (MAJOR) · 矩阵定位点对"
 	case "digest_reminder":
 		return "重要 (MAJOR) · 仍未恢复"
 	case "digest_mute":

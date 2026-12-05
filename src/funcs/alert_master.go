@@ -276,6 +276,7 @@ func MasterAlertSweep() {
 			}
 		}
 	}
+	var unreachNames []string
 	for addr, member := range netMap {
 		if !member.Pingmesh {
 			continue
@@ -284,6 +285,7 @@ func MasterAlertSweep() {
 		snap, ok := res.snap, res.ok
 		pkey := probeKeyPrefix + addr
 		if !ok {
+			unreachNames = append(unreachNames, endLabel(addr, member.Name))
 			seelog.Info("[func:MasterAlertSweep] probe unreachable ", member.Name, " (", addr, ")")
 			probeUpSince[addr] = time.Time{}
 			probeDownStreak[addr]++
@@ -416,6 +418,7 @@ func MasterAlertSweep() {
 			}
 		}
 	}
+	recordSweepMatrix(delta.cells, unreachNames, now)
 	settleEvents(delta)
 	seelog.Debug("[func:MasterAlertSweep] finish")
 }

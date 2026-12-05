@@ -429,7 +429,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
           <Table sx={tableSx}>
             <TableHead>
               <TableRow>
-                <TableCell>开始</TableCell><TableCell>事件</TableCell><TableCell>故障点对</TableCell>
+                <TableCell>开始</TableCell><TableCell>事件</TableCell><TableCell>矩阵定位 / 故障点</TableCell>
                 <TableCell>链路</TableCell><TableCell>状态</TableCell><TableCell>恢复</TableCell><TableCell sx={{ width: 130 }}>操作</TableCell>
               </TableRow>
             </TableHead>
@@ -440,6 +440,11 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
                   <TableCell sx={{ width: 130, fontFamily: mono, fontSize: 12.5, whiteSpace: 'nowrap' }}>#{ev.id}</TableCell>
                   <TableCell sx={{ fontWeight: 700 }}>
                     {ev.kind === 'probe' && <Badge tone="orange" sx={{ mr: 0.75 }}>探针离线</Badge>}
+                    {ev.kind !== 'probe' && (ev.suspects || []).length > 0 && (
+                      <Badge tone={ev.suspects[0].kind.startsWith('node_') ? 'red' : 'yellow'} sx={{ mr: 0.75 }}>
+                        {ev.suspects[0].kind_label}{ev.suspects.length > 1 ? ` +${ev.suspects.length - 1}` : ''}
+                      </Badge>
+                    )}
                     {ev.headline}
                   </TableCell>
                   <TableCell sx={{ width: 72, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{ev.recovered} / {ev.links}</TableCell>
@@ -567,7 +572,23 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
                 处理说明：{eventOpen.ack_reason}
               </Box>
             )}
-            {eventOpen.judgment && (
+            {(eventOpen.suspects || []).length > 0 ? (
+              <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(280px, 1fr))', gap: 1, mb: 2 }}>
+                {eventOpen.suspects.map((s, idx) => (
+                  <Box key={idx} sx={{ px: 1.5, py: 1.25, borderRadius: '8px', bgcolor: '#fff5f5', border: '1px solid #fecaca' }}>
+                    <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mb: 0.5 }}>
+                      <Badge tone={s.kind === 'node_both' || s.kind === 'link_bi' ? 'red' : s.kind === 'link_uni' ? 'yellow' : 'orange'}>
+                        {s.kind_label}
+                      </Badge>
+                      <b>{s.kind.startsWith('node_') ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`}</b>
+                      <Box sx={{ flex: 1 }} />
+                      <Badge tone="indigo">置信度 {s.confidence}%</Badge>
+                    </Box>
+                    <Box sx={{ fontSize: 12.5, color: palette.text2, lineHeight: 1.45 }}>{s.evidence}</Box>
+                  </Box>
+                ))}
+              </Box>
+            ) : eventOpen.judgment && (
               <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(240px, 1fr))', gap: 1, mb: 2 }}>
                 {eventOpen.judgment.replace(/。$/, '').split('；').filter(Boolean).map((part) => (
                   <Box key={part} sx={{ px: 1.5, py: 1, borderRadius: '8px', bgcolor: '#f8fafc', border: `1px solid ${palette.border}`, fontSize: 13 }}>{part}</Box>

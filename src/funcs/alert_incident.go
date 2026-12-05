@@ -23,6 +23,8 @@ type alertEvent struct {
 	Headline   string            `json:"headline"`
 	Judgment   string            `json:"judgment"`
 	Lines      []string          `json:"lines"`
+	Suspects   []MatrixSuspect   `json:"suspects,omitempty"`
+	RootNodes  []string          `json:"root_nodes,omitempty"`
 	Members    map[string]string `json:"members"` // key=from|to 或 PROBE|addr, value=展示名
 	Resolved   map[string]bool   `json:"resolved"`
 	LastNotify time.Time         `json:"lastnotify"`
@@ -33,9 +35,11 @@ type alertEvent struct {
 }
 
 const (
-	// eventMergeWindow 跨探测周期的同故障归并窗口：避免错峰导致 A→B 与 B→A 隔 10s 拆成两条事件连发两次 @all
-	eventMergeWindow = 45 * time.Second
-	probeKeyPrefix   = "PROBE|"
+	// eventMergeWindow 跨探测周期的同点对反向归并窗口：避免错峰导致 A→B 与 B→A 隔 10s 拆成两条事件连发两次 @all
+	eventMergeWindow = 60 * time.Second
+	// rootMergeWindow 同一根因节点故障扩散的归并窗口：避免同一节点波动时每 10 秒新开事件疯狂刷屏
+	rootMergeWindow = 3 * time.Minute
+	probeKeyPrefix  = "PROBE|"
 )
 
 var (
@@ -489,27 +493,67 @@ func unorderedPairKey(k string) string {
 	return ps[1] + "|" + ps[0]
 }
 
-// findMergeTarget 查找是否存在最近 45 秒内打开的、与本批新故障共享同一无序点对的活跃事件
-func findMergeTarget(now time.Time, keys []string) *alertEvent {
+// findMergeTarget 查找是否存在可归并的活跃事件：
+// 1. 60s 内与本批新故障共享同一无序点对 (A→B / B→A)；
+// 2. 3 分钟内活跃且与本批定位出的根因节点 (RootNodes) 有交集，或本批新链路直接命中已有事件的根因节点。
+func findMergeTarget(now time.Time, keys []string, newRoots []string) *alertEvent {
 	pairs := map[string]bool{}
+	endpoints := map[string]bool{}
 	for _, k := range keys {
 		pairs[unorderedPairKey(k)] = true
+		if ps := strings.SplitN(k, "|", 2); len(ps) == 2 {
+			endpoints[ps[0]] = true
+			endpoints[ps[1]] = true
+		}
 	}
+	rootSet := map[string]bool{}
+	for _, r := range newRoots {
+		if r != "" {
+			rootSet[r] = true
+		}
+	}
+
 	var match *alertEvent
 	for _, ev := range openEvents {
 		if ev.Kind == "probe" {
 			continue
 		}
-		if now.Sub(ev.Opened) > eventMergeWindow || now.Before(ev.Opened) {
+		age := now.Sub(ev.Opened)
+		if age < 0 {
 			continue
 		}
-		for mk := range ev.Members {
-			if pairs[unorderedPairKey(mk)] {
-				if match == nil || ev.Opened.After(match.Opened) {
-					match = ev
+		matched := false
+		// 规则 1: 60s 内同点对反向归并
+		if age <= eventMergeWindow {
+			for mk := range ev.Members {
+				if pairs[unorderedPairKey(mk)] {
+					matched = true
+					break
 				}
-				break
 			}
+		}
+		// 规则 2: 3 分钟内同根因节点扩散归并（防止同一节点震荡时每 10s 裂变成新事件刷屏）
+		if !matched && age <= rootMergeWindow {
+			for _, er := range ev.RootNodes {
+				if rootSet[er] || endpoints[er] {
+					matched = true
+					break
+				}
+			}
+			// 若已有事件尚无 RootNodes（如刚起于第 1 条单向链路），而本轮同源扩散已明确收敛到某一根因节点
+			if !matched && len(rootSet) > 0 {
+				for mk := range ev.Members {
+					if ps := strings.SplitN(mk, "|", 2); len(ps) == 2 {
+						if rootSet[ps[0]] || rootSet[ps[1]] {
+							matched = true
+							break
+						}
+					}
+				}
+			}
+		}
+		if matched && (match == nil || ev.Opened.After(match.Opened)) {
+			match = ev
 		}
 	}
 	return match
@@ -549,11 +593,15 @@ func settleEvents(d sweepDelta) {
 
 	if len(d.newBad) > 0 {
 		newKeys := make([]string, 0, len(d.newBad))
+		newFocus := map[string]bool{}
 		for _, it := range d.newBad {
-			newKeys = append(newKeys, masterIncidentKey(it.log.Fromip, it.log.Targetip))
+			k := masterIncidentKey(it.log.Fromip, it.log.Targetip)
+			newKeys = append(newKeys, k)
+			newFocus[k] = true
 		}
-		if merged := findMergeTarget(d.now, newKeys); merged != nil {
-			// 45s 内同点对对端也超阈值：归并入同一事件，不重复发 @all 轰炸
+		prelim := localizeFocus(d.cells, newFocus)
+		if merged := findMergeTarget(d.now, newKeys, prelim.RootNodes); merged != nil {
+			// 归并入同点对或同根因活跃事件，刷新矩阵定位结论，不重复发 @all 轰炸
 			focus := map[string]bool{}
 			for k := range merged.Members {
 				if !merged.Resolved[k] {
@@ -572,6 +620,8 @@ func settleEvents(d sweepDelta) {
 				merged.Headline = view.Headline
 				merged.Judgment = view.Judgment
 				merged.Lines = view.Lines
+				merged.Suspects = view.Suspects
+				merged.RootNodes = view.RootNodes
 			}
 			saveEvent(merged, false)
 			seelog.Info("[func:settleEvents] merged ", len(d.newBad), " links into recent event ", merged.ID, ": ", merged.Headline)
@@ -580,20 +630,19 @@ func settleEvents(d sweepDelta) {
 				ID: newEventID(d.now), Opened: d.now, LastNotify: d.now,
 				Members: map[string]string{}, Resolved: map[string]bool{},
 			}
-			focus := map[string]bool{}
 			for _, it := range d.newBad {
 				k := masterIncidentKey(it.log.Fromip, it.log.Targetip)
 				ev.Members[k] = endLabel(it.log.Fromip, it.log.Fromname) + " → " + endLabel(it.log.Targetip, it.log.Targetname)
-				focus[k] = true
 				eventOfLink[k] = ev.ID
 			}
-			view := localizeFocus(d.cells, focus)
-			ev.Headline = view.Headline
-			ev.Judgment = view.Judgment
-			ev.Lines = view.Lines
+			ev.Headline = prelim.Headline
+			ev.Judgment = prelim.Judgment
+			ev.Lines = prelim.Lines
+			ev.Suspects = prelim.Suspects
+			ev.RootNodes = prelim.RootNodes
 			openEvents[ev.ID] = ev
 			saveEvent(ev, false)
-			toSend = append(toSend, eventAlertMsg(ev, view, d.now))
+			toSend = append(toSend, eventAlertMsg(ev, prelim, d.now))
 			seelog.Info("[func:settleEvents] event ", ev.ID, " opened: ", ev.Headline)
 		}
 	}
@@ -754,6 +803,7 @@ type AlertEventRecord struct {
 	AckUntil  string             `json:"ack_until,omitempty"`
 	AckBy     string             `json:"ack_by,omitempty"`
 	AckReason string             `json:"ack_reason,omitempty"`
+	Suspects  []MatrixSuspect    `json:"suspects,omitempty"`
 	Members   []AlertEventMember `json:"members"`
 }
 
@@ -786,7 +836,7 @@ func ListAlertEvents(start, end string) []AlertEventRecord {
 		}
 		rec := AlertEventRecord{
 			ID: ev.ID, Kind: ev.Kind, Opened: ev.Opened.Format("2006-01-02 15:04:05"), Closed: closed,
-			Headline: ev.Headline, Judgment: ev.Judgment, Lines: ev.Lines,
+			Headline: ev.Headline, Judgment: ev.Judgment, Lines: ev.Lines, Suspects: ev.Suspects,
 			Links: len(ev.Members), Open: closed == "",
 			Acked: acked, AckUntil: ackUntil, AckBy: ev.AckBy, AckReason: ev.AckReason,
 		}

@@ -1,9 +1,10 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Button, Checkbox, GlobalStyles, Switch, TextField, ThemeProvider, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
-import { EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
+import { Badge, EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
 import PingChartDialog from '../components/PingChartDialog';
 import { useToast } from '../components/Feedback';
 import { delayLevel, delayRisePct, dlocal, fmtMs, fromInputTime, getJSON, meshQueryString, nodeName, proxyMeshUrl, runPool, sourceNodes } from '../api';
+import { diagnoseMatrixCells } from '../matrixDiagnose';
 import { mono, palette, shadowLg } from '../theme';
 
 const MOBILE = '@media (max-width:900px)';
@@ -196,6 +197,12 @@ const meshSx = {
   '& .mesh-l2': { background: '#fbbf24', color: '#78350f' },
   '& .mesh-l3': { background: '#fb923c', color: '#7c2d12' },
   '& .mesh-l4': { background: '#f43f5e' },
+  // 矩阵故障点聚焦高亮
+  '& .mesh-cell.dim': { opacity: 0.22, filter: 'grayscale(0.35)' },
+  '& .mesh-cell.hl': { boxShadow: '0 0 0 2px #fff, 0 0 0 4px #ef4444', zIndex: 4 },
+  '& .mesh-cell.hl-axis': { boxShadow: 'inset 0 0 0 1.5px rgba(255,255,255,.75)' },
+  '& .mesh-table th.hl-head': { background: '#fef2f2 !important', borderRadius: '6px' },
+  '& .mesh-table th.hl-head .col-name, & .mesh-table th.hl-head .src-name': { color: '#b91c1c' },
   '&.mesh-zoom-compact': { '--mesh-gap': '3px', '--mesh-font': '11px', '--mesh-radius': '5px', '--mesh-row': '108px' },
   '&.mesh-zoom-compact .mesh-table th.col-h .col-ip, &.mesh-zoom-compact .mesh-table th.row-h .src-ip': { display: 'none' },
   '&.mesh-zoom-compact .mesh-table th.col-h .col-name': { fontSize: 10.5 },
@@ -252,6 +259,10 @@ export default function Pingmesh({ config }) {
   const [chart, setChart] = useState(null);
   const [fit, setFit] = useState(null);
   const [, setResizeTick] = useState(0);
+  const [diagMode, setDiagMode] = useState('window'); // 'window' | 'alert'
+  const [alertDiag, setAlertDiag] = useState(null);
+  const [alertDiagLoading, setAlertDiagLoading] = useState(false);
+  const [focusIdx, setFocusIdx] = useState(-1);
 
   const rootRef = useRef(null);
   const wrapRef = useRef(null);
@@ -325,6 +336,19 @@ export default function Pingmesh({ config }) {
     load();
     return () => { if (loadCtrl.current) loadCtrl.current.abort(); };
   }, [load]);
+
+  const fetchAlertDiag = useCallback(() => {
+    setAlertDiagLoading(true);
+    getJSON('/api/matrix/diagnose.json', { timeout: 15000 })
+      .then((res) => { if (res && res.diagnosis) setAlertDiag(res.diagnosis); })
+      .catch(() => {})
+      .finally(() => setAlertDiagLoading(false));
+  }, []);
+
+  useEffect(() => {
+    if (diagMode === 'alert') fetchAlertDiag();
+    setFocusIdx(-1);
+  }, [diagMode, fetchAlertDiag]);
 
   useEffect(() => {
     try { localStorage.setItem('mesh-zoom', zoom); } catch (e) { /* 隐私模式 */ }
@@ -413,25 +437,73 @@ export default function Pingmesh({ config }) {
     setChart({ title: nodeName(cfg, src) + ' → ' + nodeName(cfg, dst) + ' (' + dst + ')', apiurl });
   };
 
+  // 基于当前窗口矩阵数据零延迟做全矩阵交叉故障点定位
+  const windowDiag = useMemo(() => {
+    if (!rendered || sources.length === 0) return null;
+    const cells = [];
+    for (const s of sources) {
+      const row = meshData[s.Addr];
+      if (!row || row.error || !row.cells) continue;
+      const monitored = ((cfg.Network || {})[s.Addr] || {}).Ping || [];
+      for (const t of targets) {
+        if (t === s.Addr || monitored.indexOf(t) < 0) continue;
+        const c = row.cells[t];
+        if (!c || c.points === 0) continue;
+        const lvl = delayLevel(c.avgdelay, c.loss, c.baseline);
+        cells.push({
+          fromIP: s.Addr, fromName: s.Name, toIP: t, toName: nodeName(cfg, t),
+          ok: lvl < 3, delay: c.avgdelay || 0, loss: c.loss || 0,
+        });
+      }
+    }
+    if (cells.length === 0) return null;
+    return diagnoseMatrixCells(cells);
+  }, [rendered, sources, targets, meshData, cfg]);
+
+  const activeDiag = diagMode === 'alert' ? alertDiag : windowDiag;
+  const activeSuspect = activeDiag && activeDiag.suspects && focusIdx >= 0 && focusIdx < activeDiag.suspects.length
+    ? activeDiag.suspects[focusIdx] : null;
+  const focusCellSet = useMemo(() => new Set((activeSuspect && activeSuspect.cells) || []), [activeSuspect]);
+  const isRowHighlighted = (addr) => {
+    if (!activeSuspect) return false;
+    if (activeSuspect.kind === 'node_both' || activeSuspect.kind === 'node_out') return activeSuspect.ip === addr;
+    if (activeSuspect.kind === 'link_bi') return activeSuspect.ip === addr || activeSuspect.peer_ip === addr;
+    if (activeSuspect.kind === 'link_uni') return activeSuspect.ip === addr;
+    return false;
+  };
+  const isColHighlighted = (addr) => {
+    if (!activeSuspect) return false;
+    if (activeSuspect.kind === 'node_both' || activeSuspect.kind === 'node_in') return activeSuspect.ip === addr;
+    if (activeSuspect.kind === 'link_bi') return activeSuspect.ip === addr || activeSuspect.peer_ip === addr;
+    if (activeSuspect.kind === 'link_uni') return activeSuspect.peer_ip === addr;
+    return false;
+  };
+
   const cellPx = fit ? fit.cell : 96;
   let stTotal = 0; let stOk = 0; let stBad = 0; let stSum = 0; let stCnt = 0; let stFailNodes = 0;
   const rows = sources.map((s) => {
     const row = meshData[s.Addr];
     if (row && row.error) stFailNodes++;
     const monitoredList = ((cfg.Network || {})[s.Addr] || {}).Ping || [];
+    const rowHl = isRowHighlighted(s.Addr);
     const cells = targets.map((t) => {
       if (t === s.Addr) return <td key={t}><div className="mesh-cell self" title="自身" /></td>;
       const c = row && row.cells ? row.cells[t] : null;
+      const colHl = isColHighlighted(t);
+      const cellKey = `${s.Addr}|${t}`;
+      const hitCell = focusCellSet.has(cellKey);
+      const onAxis = rowHl || colHl;
+      const focusCls = activeSuspect ? (hitCell ? ' hl' : (onAxis ? ' hl-axis' : ' dim')) : '';
       if (monitoredList.indexOf(t) < 0 || !row || row.error || !c || c.points === 0) {
         const err = !!(row && row.error);
-        return <td key={t}><div className="mesh-cell na" title={err ? '节点不可达' : '无数据'}>{err ? '!' : ''}</div></td>;
+        return <td key={t}><div className={'mesh-cell na' + (activeSuspect && !onAxis ? ' dim' : '')} title={err ? '节点不可达' : '无数据'}>{err ? '!' : ''}</div></td>;
       }
       const lvl = delayLevel(c.avgdelay, c.loss, c.baseline);
       stTotal++; stSum += c.avgdelay; stCnt++;
       if (lvl >= 3) stBad++; else stOk++;
       return (
         <td key={t}>
-          <div className={'mesh-cell mesh-l' + lvl} title={cellTip(s.Name, nodeName(cfg, t), c)} onClick={() => openCell(s.Addr, t)}>
+          <div className={'mesh-cell mesh-l' + lvl + focusCls} title={cellTip(s.Name, nodeName(cfg, t), c)} onClick={() => openCell(s.Addr, t)}>
             <CellBody c={c} cellPx={cellPx} />
           </div>
         </td>
@@ -439,7 +511,7 @@ export default function Pingmesh({ config }) {
     });
     return (
       <tr key={s.Addr}>
-        <th className="row-h"><span className="src-name">{s.Name}</span><span className="src-ip mono">{s.Addr}</span></th>
+        <th className={'row-h' + (rowHl ? ' hl-head' : '')}><span className="src-name">{s.Name}</span><span className="src-ip mono">{s.Addr}</span></th>
         {cells}
       </tr>
     );
@@ -529,6 +601,16 @@ export default function Pingmesh({ config }) {
           <Typography component="span" sx={{ color: palette.text3, fontSize: 11.5 }}>{fitHint}</Typography>
         </ToolbarBox>
 
+        <MatrixDiagnosisBar
+          diag={activeDiag}
+          mode={diagMode}
+          onMode={setDiagMode}
+          loading={diagMode === 'alert' && alertDiagLoading}
+          onRefreshAlert={fetchAlertDiag}
+          focusIdx={focusIdx}
+          onFocus={(i) => setFocusIdx((cur) => (cur === i ? -1 : i))}
+        />
+
         <Box ref={wrapRef} className={zoomCls} sx={meshSx} style={wrapStyle}>
           {sources.length === 0 ? (
             <table className="mesh-table"><tbody><tr><td>
@@ -540,7 +622,7 @@ export default function Pingmesh({ config }) {
                 <tr>
                   <th className="row-h corner">源 \ 目标</th>
                   {targets.map((t) => (
-                    <th key={t} className="col-h" title={nodeName(cfg, t) + ' · ' + t}>
+                    <th key={t} className={'col-h' + (isColHighlighted(t) ? ' hl-head' : '')} title={nodeName(cfg, t) + ' · ' + t}>
                       <span className="col-name">{nodeName(cfg, t)}</span>
                       <span className="col-ip mono">{t}</span>
                     </th>
@@ -582,6 +664,104 @@ function Legend({ sq, children }) {
     <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
       <Box component="span" sx={{ width: 12, height: 12, borderRadius: '3px', display: 'inline-block', flex: 'none', boxShadow: 'inset 0 0 0 1px rgba(15,23,42,.06)', ...sq }} />
       {children}
+    </Box>
+  );
+}
+
+const SUSPECT_TONE = {
+  node_both: 'red',
+  node_out: 'orange',
+  node_in: 'orange',
+  link_bi: 'red',
+  link_uni: 'yellow',
+};
+
+function MatrixDiagnosisBar({ diag, mode, onMode, loading, onRefreshAlert, focusIdx, onFocus }) {
+  const suspects = (diag && diag.suspects) || [];
+  const hasBad = diag && diag.bad_cells > 0 && suspects.length > 0;
+
+  return (
+    <Box sx={{
+      mb: 1.5, px: 1.75, py: hasBad ? 1.5 : 1, borderRadius: '10px',
+      border: `1px solid ${hasBad ? '#fecaca' : '#d1fae5'}`,
+      bgcolor: hasBad ? '#fff5f5' : '#ecfdf5',
+      transition: 'all .15s',
+    }}>
+      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap' }}>
+        <Badge tone={hasBad ? 'red' : 'green'} dot>矩阵定位</Badge>
+        <Typography sx={{ fontSize: 13, fontWeight: 700, color: hasBad ? '#991b1b' : '#065f46' }}>
+          {!diag
+            ? (loading ? '正在采集实时告警矩阵...' : '等待矩阵数据加载...')
+            : hasBad
+              ? `${diag.headline}（覆盖 ${diag.bad_cells} / ${diag.total_cells} 条异常链路，点击下方卡片在矩阵中聚焦高亮）`
+              : `全网正常 · ${diag.total_cells} / ${diag.total_cells} 条监测链路均无异常`}
+        </Typography>
+        {diag && (diag.unreachable_probes || []).length > 0 && (
+          <Badge tone="orange">不可达探针: {diag.unreachable_probes.join('、')}</Badge>
+        )}
+        <Box sx={{ flex: 1 }} />
+        {focusIdx >= 0 && (
+          <Button size="small" variant="outlined" onClick={() => onFocus(focusIdx)}
+            sx={{ py: '2px', px: 1, fontSize: 12, minWidth: 0, color: '#b91c1c', borderColor: '#fca5a5', bgcolor: '#fff' }}>
+            取消高亮
+          </Button>
+        )}
+        <ToggleButtonGroup exclusive size="small" value={mode} onChange={(_, v) => v && onMode(v)}
+          sx={{ bgcolor: '#fff', '& .MuiToggleButton-root': { py: '3px', px: '10px', fontSize: 12, lineHeight: 1.2 } }}>
+          <ToggleButton value="window" title="按当前所选时间窗（含历史回溯）的矩阵指标定位">矩阵窗口</ToggleButton>
+          <ToggleButton value="alert" title="按主节点实时告警规则阈值定位（与企微告警完全同源）">告警规则</ToggleButton>
+        </ToggleButtonGroup>
+        {mode === 'alert' && (
+          <Button size="small" variant="outlined" disabled={loading} onClick={onRefreshAlert}
+            sx={{ py: '3px', px: 1, fontSize: 12, minWidth: 0, bgcolor: '#fff' }}>
+            {loading ? '诊断中...' : '重算'}
+          </Button>
+        )}
+      </Box>
+
+      {hasBad && (
+        <Box sx={{
+          mt: 1.25, display: 'grid', gap: 1,
+          gridTemplateColumns: 'repeat(auto-fill, minmax(290px, 1fr))',
+        }}>
+          {suspects.map((s, idx) => {
+            const active = idx === focusIdx;
+            const title = s.kind.startsWith('node_')
+              ? s.node
+              : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`;
+            return (
+              <Box key={`${s.kind}|${s.node}|${s.peer || ''}|${idx}`} onClick={() => onFocus(idx)}
+                sx={{
+                  p: '10px 12px', borderRadius: '8px', cursor: 'pointer', userSelect: 'none',
+                  bgcolor: active ? '#fef2f2' : '#fff',
+                  border: `1.5px solid ${active ? '#ef4444' : palette.border}`,
+                  boxShadow: active ? '0 0 0 2px rgba(239,68,68,.15)' : 'none',
+                  transition: 'all .12s',
+                  '&:hover': { borderColor: '#f87171', bgcolor: '#fffafa' },
+                }}>
+                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mb: 0.5 }}>
+                  <Badge tone={SUSPECT_TONE[s.kind] || 'red'}>{s.kind_label}</Badge>
+                  <Typography component="span" sx={{ fontWeight: 800, fontSize: 13.5, color: palette.text }}>{title}</Typography>
+                  <Box sx={{ flex: 1 }} />
+                  <Badge tone="indigo">置信度 {s.confidence}%</Badge>
+                </Box>
+                <Typography sx={{ fontSize: 12, color: palette.text2, lineHeight: 1.45 }}>
+                  {s.evidence}
+                </Typography>
+                <Box sx={{ mt: 0.5, display: 'flex', alignItems: 'center', gap: 1.25, fontSize: 11.5, color: palette.text3, fontFamily: mono }}>
+                  <span>覆盖 {s.covered} 条异常</span>
+                  {s.max_loss > 0 && <span>峰值丢包 {Number(s.max_loss).toFixed(1)}%</span>}
+                  {s.max_delay > 0 && <span>峰值延迟 {Number(s.max_delay).toFixed(1)}ms</span>}
+                  <Box sx={{ flex: 1 }} />
+                  <Box component="span" sx={{ color: active ? '#b91c1c' : palette.primary, fontFamily: 'inherit', fontWeight: 600 }}>
+                    {active ? '已高亮' : '矩阵高亮 →'}
+                  </Box>
+                </Box>
+              </Box>
+            );
+          })}
+        </Box>
+      )}
     </Box>
   );
 }

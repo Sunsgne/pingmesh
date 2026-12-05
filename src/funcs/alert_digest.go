@@ -35,9 +35,11 @@ type meshCell struct {
 
 // digestView 用整张矩阵对照后得到的故障点。
 type digestView struct {
-	Headline string
-	Judgment string
-	Lines    []string
+	Headline  string
+	Judgment  string
+	Lines     []string
+	Suspects  []MatrixSuspect
+	RootNodes []string
 }
 
 func endKey(ip, name string) string {
@@ -62,150 +64,22 @@ func localizeMatrix(cells []meshCell) digestView {
 }
 
 // localizeFocus 只对 focus 里的异常格定位（同一事件的链路），对照时仍按整张矩阵的真实状态计数。
-// focus 为 nil 时取全部异常格。
+// 内部委托给 DiagnoseMatrix（全矩阵交叉反证 + 迭代集合覆盖），精准定位单点双向/出向/入向、多点并发或孤立链路。
 func localizeFocus(cells []meshCell, focus map[string]bool) digestView {
 	inFocus := func(c meshCell) bool {
 		return !c.OK && (focus == nil || focus[c.FromIP+"|"+c.ToIP])
 	}
-	type ns struct {
-		label               string
-		outBad, outOK       int
-		inBad, inOK         int
-		outBadAll, inBadAll int
-		peers               map[string]bool
-	}
-	nodes := map[string]*ns{}
-	ensure := func(ip, name string) *ns {
-		k := endKey(ip, name)
-		n := nodes[k]
-		if n == nil {
-			n = &ns{label: endLabel(ip, name), peers: map[string]bool{}}
-			nodes[k] = n
-		}
-		if name != "" {
-			n.label = name
-		}
-		return n
-	}
-	badN := 0
-	for _, c := range cells {
-		a, b := ensure(c.FromIP, c.FromName), ensure(c.ToIP, c.ToName)
-		bk := endKey(c.ToIP, c.ToName)
-		ak := endKey(c.FromIP, c.FromName)
-		if c.OK {
-			a.outOK++
-			b.inOK++
-			continue
-		}
-		a.outBadAll++
-		b.inBadAll++
-		if !inFocus(c) {
-			continue
-		}
-		badN++
-		a.outBad++
-		b.inBad++
-		a.peers[bk] = true
-		b.peers[ak] = true
-	}
-	if badN == 0 {
+	diag := DiagnoseMatrix(cells, focus)
+	if diag.BadCells == 0 {
 		return digestView{Headline: "无异常点对", Judgment: "矩阵内没有超阈值的方向。"}
 	}
-	type cand struct {
-		key   string
-		score int
+	return digestView{
+		Headline:  diag.Headline,
+		Judgment:  diag.Summary,
+		Lines:     badLinesForDiagnosis(cells, diag, inFocus),
+		Suspects:  diag.Suspects,
+		RootNodes: diag.RootNodes,
 	}
-	var best *cand
-	for k, n := range nodes {
-		incident := n.outBad + n.inBad
-		if len(n.peers) < 3 || incident < 3 || incident*5 < badN*4 {
-			continue
-		}
-		if best == nil || incident > best.score || (incident == best.score && n.label < nodes[best.key].label) {
-			best = &cand{key: k, score: incident}
-		}
-	}
-	if best != nil {
-		n := nodes[best.key]
-		lines := badLinesTouching(cells, best.key, inFocus)
-		return digestView{
-			Headline: "节点 " + n.label,
-			Judgment: "行 " + n.label + " " + countText(n.outOK, n.outBadAll) + "；列 " + n.label + " " + countText(n.inOK, n.inBadAll) + "。",
-			Lines:    lines,
-		}
-	}
-	type pair struct {
-		a, b         string
-		aName, bName string
-		abBad, baBad bool
-	}
-	seen := map[string]*pair{}
-	var order []string
-	for _, c := range cells {
-		if !inFocus(c) {
-			continue
-		}
-		a, b := endKey(c.FromIP, c.FromName), endKey(c.ToIP, c.ToName)
-		lo, hi := a, b
-		loName, hiName := endLabel(c.FromIP, c.FromName), endLabel(c.ToIP, c.ToName)
-		fwd := true
-		if hi < lo {
-			lo, hi = hi, lo
-			loName, hiName = hiName, loName
-			fwd = false
-		}
-		k := lo + "|" + hi
-		p := seen[k]
-		if p == nil {
-			p = &pair{a: lo, b: hi, aName: loName, bName: hiName}
-			seen[k] = p
-			order = append(order, k)
-		}
-		if fwd {
-			p.abBad = true
-		} else {
-			p.baBad = true
-		}
-	}
-	sort.Strings(order)
-	var isolated, nonIsolated []*pair
-	for _, k := range order {
-		p := seen[k]
-		if restBad(cells, p.a, p.b) == 0 && restBad(cells, p.b, p.a) == 0 {
-			isolated = append(isolated, p)
-		} else {
-			nonIsolated = append(nonIsolated, p)
-		}
-	}
-	// 孤立点对排在前面，但绝不丢弃同轮出现的非孤立点对，避免漏报且保持与事件链路数一致
-	use := append(append([]*pair{}, isolated...), nonIsolated...)
-	isolatedOnly := len(isolated) > 0 && len(nonIsolated) == 0
-	var heads, judges, lines []string
-	for _, p := range use {
-		if p.abBad && p.baBad {
-			heads = append(heads, p.aName+" ↔ "+p.bName)
-		} else if p.abBad {
-			heads = append(heads, p.aName+" → "+p.bName)
-		} else {
-			heads = append(heads, p.bName+" → "+p.aName)
-		}
-		if isolatedOnly {
-			judges = append(judges, rowColText(cells, p.a, p.b, p.aName)+"；"+rowColText(cells, p.b, p.a, p.bName))
-		}
-		lines = append(lines, pairDirectionLines(cells, p.a, p.b)...)
-	}
-	judgment := strings.Join(judges, "。")
-	if !isolatedOnly {
-		if len(isolated) > 0 {
-			judgment = "包含孤立故障点对及并发异常链路，详情见实测明细。"
-		} else {
-			judgment = "这些点对同时超阈值，两端到其他节点也有异常，不能收成一个节点。"
-		}
-	}
-	if judgment != "" && !strings.HasSuffix(judgment, "。") {
-		judgment += "。"
-	}
-	return digestView{Headline: strings.Join(heads, "；"), Judgment: judgment, Lines: lines}
 }
 
 func rowColText(cells []meshCell, self, except, label string) string {
