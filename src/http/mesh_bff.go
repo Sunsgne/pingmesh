@@ -138,12 +138,19 @@ func evalCellRuleHealth(cell PingmeshCell, rule map[string]string) (bool, string
 	thdD, _ := strconv.ParseFloat(rule["Thdavgdelay"], 64)
 	thdL, _ := strconv.ParseFloat(rule["Thdloss"], 64)
 	thdJ, _ := strconv.ParseFloat(rule["Thdjitter"], 64)
+	rise, _ := strconv.ParseFloat(rule["Thdriseprct"], 64)
+	// 专线动态阈值：结合绝对上限与相对基线涨幅，用该格自身 24h 基线判定，口径与实时告警一致
+	effD := funcs.EffectiveDelayThreshold(thdD, rise, cell.Baseline)
 	var parts []string
 	if thdL > 0 && cell.Loss >= thdL {
 		parts = append(parts, fmt.Sprintf("丢包 %.1f%% ≥ %s%%", cell.Loss, rule["Thdloss"]))
 	}
-	if thdD > 0 && cell.AvgDelay >= thdD {
-		parts = append(parts, fmt.Sprintf("延迟 %.1fms ≥ %sms", cell.AvgDelay, rule["Thdavgdelay"]))
+	if effD > 0 && cell.AvgDelay >= effD {
+		if rise > 0 && cell.Baseline > 0 && effD < thdD {
+			parts = append(parts, fmt.Sprintf("延迟 %.1fms ≥ 基线×%.2f(%.0fms)", cell.AvgDelay, 1+rise/100, effD))
+		} else {
+			parts = append(parts, fmt.Sprintf("延迟 %.1fms ≥ %.0fms", cell.AvgDelay, effD))
+		}
 	}
 	if thdJ > 0 && cell.Jitter >= thdJ {
 		parts = append(parts, fmt.Sprintf("抖动 %.1fms ≥ %sms", cell.Jitter, rule["Thdjitter"]))

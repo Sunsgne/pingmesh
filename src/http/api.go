@@ -667,7 +667,9 @@ func configApiRoutes() {
 						return true
 					}
 					if !chk("Pinterval", 10, 60000, "链路探测间隔(ms)") || !chk("Pcount", 1, 1000, "链路探测包数") ||
-						!chk("Ptimeout", 50, 10000, "链路单包超时(ms)") || !chk("Psize", 24, 1472, "链路探测包大小") {
+						!chk("Ptimeout", 50, 10000, "链路单包超时(ms)") || !chk("Psize", 24, 1472, "链路探测包大小") ||
+						!chk("Thdriseprct", 0, 100000, "相对基线涨幅(%)") || !chk("Thdloss", 0, 100, "丢包率上限(%)") ||
+						!chk("Thdjitter", 0, 100000, "抖动上限(ms)") {
 						RenderJson(w, preout)
 						return
 					}

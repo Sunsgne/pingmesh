@@ -183,6 +183,7 @@ func evalRuleWindow(target string, rule map[string]string) (ok bool, b WindowBre
 	if g.Db == nil || target == "" {
 		return true, b
 	}
+	rule = resolveRule(rule, target)
 	sec, _ := strconv.Atoi(rule["Thdchecksec"])
 	if sec <= 0 {
 		sec = 60
@@ -446,6 +447,7 @@ func checkAlertStatusSince(v map[string]string, timeStartStr, timeEndStr string)
 }
 
 func CheckAlertStatus(v map[string]string) bool {
+	v = resolveRule(v, v["Addr"])
 	Thdchecksec, _ := strconv.Atoi(v["Thdchecksec"])
 	timeStartStr := time.Unix((time.Now().Unix() - int64(Thdchecksec)), 0).Format("2006-01-02 15:04:05")
 	return checkAlertStatusSince(v, timeStartStr, "")
@@ -479,6 +481,7 @@ type AlertRange struct {
 
 // AlertRangeEvents 扫描区间内的异常采样点, 用滑动窗口判断是否达到触发条件; keep>0 时保留最近 keep 个异常点
 func AlertRangeEvents(v map[string]string, startStr, endStr string, keep int) AlertRange {
+	v = resolveRule(v, v["Addr"])
 	out := AlertRange{Events: []BadSample{}}
 	sec, _ := strconv.Atoi(v["Thdchecksec"])
 	occ, _ := strconv.Atoi(v["Thdoccnum"])
