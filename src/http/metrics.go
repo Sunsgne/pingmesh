@@ -1,0 +1,138 @@
+package http
+
+import (
+	"net/http"
+	"runtime"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/zenlenet/pingmesh/src/funcs"
+	"github.com/zenlenet/pingmesh/src/g"
+)
+
+var processStart = time.Now()
+
+// configMetricsRoutes 注册 Prometheus 文本格式的 /metrics 自观测端点。
+// 与 /healthz 一致: 仅暴露运维指标(无配置/密钥), 端口已由节点防火墙限内网,
+// 便于 Prometheus/Grafana 直接抓取而无需会话。
+func configMetricsRoutes() {
+	http.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		var b strings.Builder
+		writeMetrics(&b)
+		_, _ = w.Write([]byte(b.String()))
+	})
+}
+
+func lbl(v string) string {
+	r := strings.NewReplacer(`\`, `\\`, `"`, `\"`, "\n", `\n`)
+	return r.Replace(v)
+}
+
+func mHelp(b *strings.Builder, name, help, typ string) {
+	b.WriteString("# HELP " + name + " " + help + "\n")
+	b.WriteString("# TYPE " + name + " " + typ + "\n")
+}
+
+func mGauge(b *strings.Builder, name string, val float64) {
+	b.WriteString(name + " " + strconv.FormatFloat(val, 'f', -1, 64) + "\n")
+}
+
+func bool01(v bool) float64 {
+	if v {
+		return 1
+	}
+	return 0
+}
+
+func writeMetrics(b *strings.Builder) {
+	g.CfgLock.RLock()
+	ver := g.Cfg.Ver
+	node := g.Cfg.Name
+	addr := g.Cfg.Addr
+	g.CfgLock.RUnlock()
+
+	mHelp(b, "pingmesh_build_info", "构建与节点标识", "gauge")
+	b.WriteString(`pingmesh_build_info{version="` + lbl(ver) + `",commit="` + lbl(g.BuildCommit) +
+		`",node="` + lbl(node) + `",addr="` + lbl(addr) + `"} 1` + "\n")
+
+	mHelp(b, "pingmesh_up", "节点存活(恒为1, 用于抓取存活判定)", "gauge")
+	mGauge(b, "pingmesh_up", 1)
+
+	mHelp(b, "pingmesh_epoch", "配置纪元(集群收敛判定)", "gauge")
+	mGauge(b, "pingmesh_epoch", float64(g.GetEpoch()))
+
+	mHelp(b, "pingmesh_acting_master", "本节点是否为当前代理主节点", "gauge")
+	mGauge(b, "pingmesh_acting_master", bool01(g.IsActingMaster()))
+
+	// 集群成员
+	net := g.SnapshotNetwork()
+	total, mesh := 0, 0
+	for _, m := range net {
+		total++
+		if m.Pingmesh {
+			mesh++
+		}
+	}
+	mHelp(b, "pingmesh_cluster_members", "集群成员数", "gauge")
+	mGauge(b, "pingmesh_cluster_members", float64(total))
+	mHelp(b, "pingmesh_cluster_members_pingmesh", "具备探测能力的成员数", "gauge")
+	mGauge(b, "pingmesh_cluster_members_pingmesh", float64(mesh))
+
+	// 探测自观测快照
+	snap := g.GetProbeSnapshot()
+	mHelp(b, "pingmesh_probe_engine_active", "最近一轮是否使用外置高精度引擎(pmprobe)", "gauge")
+	mGauge(b, "pingmesh_probe_engine_active", bool01(snap.EngineActive))
+	mHelp(b, "pingmesh_probe_targets", "最近一轮探测目标数", "gauge")
+	mGauge(b, "pingmesh_probe_targets", float64(snap.Targets))
+	mHelp(b, "pingmesh_probe_cycle_seconds", "最近一轮探测耗时(秒)", "gauge")
+	mGauge(b, "pingmesh_probe_cycle_seconds", snap.CycleSeconds)
+	mHelp(b, "pingmesh_probe_snapshot_age_seconds", "最近一轮探测距今(秒)", "gauge")
+	age := 0.0
+	if !snap.At.IsZero() {
+		age = time.Since(snap.At).Seconds()
+	}
+	mGauge(b, "pingmesh_probe_snapshot_age_seconds", age)
+
+	// 每目标指标
+	names := map[string]string{}
+	for _, m := range net {
+		names[m.Addr] = m.Name
+	}
+	mHelp(b, "pingmesh_probe_delay_ms", "每目标平均时延(ms)", "gauge")
+	mHelp(b, "pingmesh_probe_min_delay_ms", "每目标最小时延(ms)", "gauge")
+	mHelp(b, "pingmesh_probe_max_delay_ms", "每目标最大时延(ms)", "gauge")
+	mHelp(b, "pingmesh_probe_jitter_ms", "每目标抖动(ms)", "gauge")
+	mHelp(b, "pingmesh_probe_loss_ratio", "每目标丢包率(0..1)", "gauge")
+	mHelp(b, "pingmesh_probe_sent_packets", "每目标本轮发包数", "gauge")
+	mHelp(b, "pingmesh_probe_recv_packets", "每目标本轮收包数", "gauge")
+	for _, res := range snap.Results {
+		tags := `{target="` + lbl(res.Target) + `",name="` + lbl(names[res.Target]) + `"}`
+		b.WriteString("pingmesh_probe_delay_ms" + tags + " " + strconv.FormatFloat(res.St.AvgDelay, 'f', -1, 64) + "\n")
+		b.WriteString("pingmesh_probe_min_delay_ms" + tags + " " + strconv.FormatFloat(res.St.MinDelay, 'f', -1, 64) + "\n")
+		b.WriteString("pingmesh_probe_max_delay_ms" + tags + " " + strconv.FormatFloat(res.St.MaxDelay, 'f', -1, 64) + "\n")
+		b.WriteString("pingmesh_probe_jitter_ms" + tags + " " + strconv.FormatFloat(res.St.Jitter, 'f', -1, 64) + "\n")
+		b.WriteString("pingmesh_probe_loss_ratio" + tags + " " + strconv.FormatFloat(res.St.LossPk/100.0, 'f', -1, 64) + "\n")
+		b.WriteString("pingmesh_probe_sent_packets" + tags + " " + strconv.Itoa(res.St.SendPk) + "\n")
+		b.WriteString("pingmesh_probe_recv_packets" + tags + " " + strconv.Itoa(res.St.RevcPk) + "\n")
+	}
+
+	// 告警
+	mHelp(b, "pingmesh_alert_open_events", "当前未恢复告警事件数", "gauge")
+	mGauge(b, "pingmesh_alert_open_events", float64(funcs.OpenEventCount()))
+
+	// Go 运行时
+	var ms runtime.MemStats
+	runtime.ReadMemStats(&ms)
+	mHelp(b, "pingmesh_goroutines", "当前 goroutine 数", "gauge")
+	mGauge(b, "pingmesh_goroutines", float64(runtime.NumGoroutine()))
+	mHelp(b, "pingmesh_memory_alloc_bytes", "当前堆分配字节", "gauge")
+	mGauge(b, "pingmesh_memory_alloc_bytes", float64(ms.Alloc))
+	mHelp(b, "pingmesh_memory_sys_bytes", "向系统申请的内存字节", "gauge")
+	mGauge(b, "pingmesh_memory_sys_bytes", float64(ms.Sys))
+	mHelp(b, "pingmesh_gc_total", "GC 次数累计", "counter")
+	mGauge(b, "pingmesh_gc_total", float64(ms.NumGC))
+	mHelp(b, "pingmesh_process_start_time_seconds", "进程启动时刻(Unix 秒)", "gauge")
+	mGauge(b, "pingmesh_process_start_time_seconds", float64(processStart.Unix()))
+}

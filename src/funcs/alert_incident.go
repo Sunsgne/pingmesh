@@ -150,6 +150,13 @@ func eventOf(key string) string {
 	return eventOfLink[key]
 }
 
+// OpenEventCount 返回当前未恢复告警事件数量(供自观测 /metrics 使用)。
+func OpenEventCount() int {
+	eventMu.Lock()
+	defer eventMu.Unlock()
+	return len(openEvents)
+}
+
 // AckEventByID 在主节点按事件编号确认告警：24 小时内暂停该事件的持续提醒，记录确认人与说明。
 func AckEventByID(id, by, reason string) error {
 	loadOpenEvents()
