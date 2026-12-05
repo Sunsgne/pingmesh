@@ -321,3 +321,121 @@ fn main() {
     };
     let _ = std::io::stdout().write_all(body.as_bytes());
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn wrap_ipv4(icmp: &[u8], ihl_words: u8) -> Vec<u8> {
+        let ihl = (ihl_words as usize) * 4;
+        let mut pkt = vec![0u8; ihl + icmp.len()];
+        pkt[0] = (4 << 4) | (ihl_words & 0x0f);
+        pkt[9] = 1; // ICMP
+        pkt[ihl..].copy_from_slice(icmp);
+        pkt
+    }
+
+    fn to_echo_reply(req: &[u8]) -> Vec<u8> {
+        let mut r = req.to_vec();
+        r[0] = 0; // Echo Reply
+        r[2] = 0;
+        r[3] = 0;
+        let cs = checksum(&r);
+        r[2] = (cs >> 8) as u8;
+        r[3] = (cs & 0xff) as u8;
+        r
+    }
+
+    #[test]
+    fn checksum_rfc1071_verifies_to_zero() {
+        let even = [0x08u8, 0x00, 0x00, 0x00, 0x12, 0x34, 0x00, 0x01];
+        let cs = checksum(&even);
+        let mut with_cs = even;
+        with_cs[2] = (cs >> 8) as u8;
+        with_cs[3] = (cs & 0xff) as u8;
+        assert_eq!(checksum(&with_cs), 0);
+
+        // 奇数长度也应正确折叠
+        let odd = [0x08u8, 0x00, 0x00, 0x00, 0x12, 0x34, 0xab];
+        let cs_odd = checksum(&odd);
+        let mut with_cs_odd = odd;
+        with_cs_odd[2] = (cs_odd >> 8) as u8;
+        with_cs_odd[3] = (cs_odd & 0xff) as u8;
+        assert_eq!(checksum(&with_cs_odd), 0);
+    }
+
+    #[test]
+    fn build_echo_clamps_payload_and_sets_checksum() {
+        let small = build_echo(0x1234, 1, 123456789, 2, 3, 4);
+        assert_eq!(small.len(), 8 + MIN_PAYLOAD);
+        assert_eq!(checksum(&small), 0);
+
+        let huge = build_echo(0x1234, 2, 987654321, 0, 0, 9999);
+        assert_eq!(huge.len(), 8 + MAX_PAYLOAD);
+        assert_eq!(checksum(&huge), 0);
+    }
+
+    #[test]
+    fn parse_reply_roundtrip_and_ip_options() {
+        let tx_ns = 1_733_456_789_123_456_789u64;
+        let req = build_echo(0x2345, 7, tx_ns, 5, 11, 56);
+        let rep = to_echo_reply(&req);
+
+        // 标准 20 字节 IPv4 头
+        let wire = wrap_ipv4(&rep, 5);
+        assert_eq!(parse_reply(&wire, 0x2345, 10, 20), Some((5, 11, tx_ns)));
+
+        // 带 IP options 的 28 字节 IPv4 头 (ihl=7)
+        let wire_opt = wrap_ipv4(&rep, 7);
+        assert_eq!(parse_reply(&wire_opt, 0x2345, 10, 20), Some((5, 11, tx_ns)));
+    }
+
+    #[test]
+    fn parse_reply_rejects_invalid_packets() {
+        let req = build_echo(0x1111, 1, 999, 1, 2, 56);
+        let rep = to_echo_reply(&req);
+
+        // Echo Request (type=8) 而非 Reply (type=0)
+        assert_eq!(parse_reply(&wrap_ipv4(&req, 5), 0x1111, 4, 4), None);
+
+        // ID 不匹配(避免与其他进程 ICMP 串包)
+        assert_eq!(parse_reply(&wrap_ipv4(&rep, 5), 0x2222, 4, 4), None);
+
+        // 越界 ti 或 pi
+        assert_eq!(parse_reply(&wrap_ipv4(&rep, 5), 0x1111, 1, 4), None);
+        assert_eq!(parse_reply(&wrap_ipv4(&rep, 5), 0x1111, 4, 2), None);
+
+        // 魔数被破坏
+        let mut bad_magic = rep.clone();
+        bad_magic[8 + 12] ^= 0xff;
+        assert_eq!(parse_reply(&wrap_ipv4(&bad_magic, 5), 0x1111, 4, 4), None);
+
+        // 截断包
+        assert_eq!(parse_reply(&[0u8; 10], 0x1111, 4, 4), None);
+        assert_eq!(parse_reply(&wrap_ipv4(&rep[..12], 5), 0x1111, 4, 4), None);
+    }
+
+    #[test]
+    fn run_handles_empty_job_without_socket() {
+        let job = Job {
+            count: 0,
+            slot_us: 1000,
+            timeout_ms: 100,
+            size: 56,
+            targets: vec!["127.0.0.1".into()],
+        };
+        let out = run(&job);
+        assert_eq!(out.rtts.len(), 1);
+        assert!(out.rtts[0].is_empty());
+
+        let empty = Job {
+            count: 3,
+            slot_us: 1000,
+            timeout_ms: 100,
+            size: 56,
+            targets: vec![],
+        };
+        assert!(run(&empty).rtts.is_empty());
+    }
+}
+
