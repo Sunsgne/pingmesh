@@ -34,9 +34,17 @@ node_ip() { echo "127.0.0.$1"; }
 
 build_bin() {
   mkdir -p "${RUN_DIR}"
-  c_grn "[build] 编译二进制(内嵌当前前端资源)..."
+  c_grn "[build] 编译 pingmesh 二进制(内嵌当前前端资源)..."
   ( cd "${REPO_ROOT}" && CGO_ENABLED=0 go build -o "${BIN}" ./src )
   c_grn "[build] -> ${BIN}"
+  if [ -d "${REPO_ROOT}/probe" ]; then
+    c_grn "[build] 编译 pmprobe 探测引擎(release)..."
+    ( cd "${REPO_ROOT}/probe" && cargo build --release >/dev/null 2>&1 )
+    # 先写临时文件再原子改名: 避免覆盖正在运行的 pmprobe 时报 ETXTBSY(Text file busy)
+    cp "${REPO_ROOT}/probe/target/release/pmprobe" "${RUN_DIR}/pmprobe.new"
+    mv -f "${RUN_DIR}/pmprobe.new" "${RUN_DIR}/pmprobe"
+    c_grn "[build] -> ${RUN_DIR}/pmprobe (引擎模式: ${TESTBED_ENGINE:-auto})"
+  fi
 }
 
 start_node() {
@@ -53,7 +61,11 @@ start_node() {
     local standbys="127.0.0.1:${PORT},127.0.0.2:${PORT}"
     args+=(-join "http://127.0.0.1:${PORT}" -token "${TOKEN}" -masters "${standbys}")
   fi
-  sudo nohup "${BIN}" "${args[@]}" >"${dir}/node.out" 2>&1 &
+  if [ -n "${TESTBED_ENGINE:-}" ]; then
+    sudo nohup env "PINGMESH_PROBE_ENGINE=${TESTBED_ENGINE}" "${BIN}" "${args[@]}" >"${dir}/node.out" 2>&1 &
+  else
+    sudo nohup "${BIN}" "${args[@]}" >"${dir}/node.out" 2>&1 &
+  fi
   echo "$!" >"${dir}/pid"
 }
 
@@ -195,6 +207,7 @@ cmd_down_quiet() {
     done
   fi
   sudo pkill -9 -f "${RUN_DIR}/pingmesh" 2>/dev/null || true
+  sudo pkill -9 -f "${RUN_DIR}/pmprobe" 2>/dev/null || true
   sleep 1
   sudo rm -rf "${RUN_DIR}"/n* "${NODES_FILE}" 2>/dev/null || true
 }

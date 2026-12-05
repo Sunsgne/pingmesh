@@ -21,6 +21,9 @@ var pingSlots = make(chan struct{}, 2)
 // 单轮探测的最大并发目标数
 const maxConcurrentTargets = 256
 
+// engineLogOnce 仅在首次成功启用外置引擎时打一条 Info, 避免每轮刷屏
+var engineLogOnce sync.Once
+
 func Ping() {
 	start := time.Now()
 	select {
@@ -123,13 +126,24 @@ func pingCyclePaced(targets []string) []targetResult {
 	}
 	to := time.Duration(timeout) * time.Millisecond
 
-	rtts := nettools.RunPingBatchPaced(ipaddrs, count, slot, to, size)
+	// 优先走外置高精度引擎(pmprobe, 内核时间戳); 不可用或本轮失败时无缝回退到内置 Go 探测器。
+	engine := "go"
+	rtts, ok := nettools.RunPingEngine(ipaddrs, count, slot, to, size)
+	if ok {
+		engine = "rust"
+		engineLogOnce.Do(func() {
+			bin, _ := nettools.EngineAvailable()
+			seelog.Info("[func:pingCyclePaced] 启用外置高精度探测引擎 pmprobe: ", bin)
+		})
+	} else {
+		rtts = nettools.RunPingBatchPaced(ipaddrs, count, slot, to, size)
+	}
 
 	batch := make([]targetResult, 0, n)
 	for i, addr := range targets {
 		batch = append(batch, targetResult{Addr: addr, Stat: finalizePingStat(rtts[i])})
 	}
-	seelog.Debug("[func:pingCyclePaced] paced ", n, " targets x ", count, " pkts, slot=", slot)
+	seelog.Debug("[func:pingCyclePaced] paced ", n, " targets x ", count, " pkts, slot=", slot, " engine=", engine)
 	return batch
 }
 
