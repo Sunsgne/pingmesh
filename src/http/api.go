@@ -9,6 +9,7 @@ import (
 	"github.com/cihub/seelog"
 	"github.com/zenlenet/pingmesh/src/funcs"
 	"github.com/zenlenet/pingmesh/src/g"
+	"github.com/zenlenet/pingmesh/src/tsdb"
 	"io"
 	"net/http"
 	"strconv"
@@ -131,8 +132,29 @@ func configApiRoutes() {
 			maxdelay[i], mindelay[i], avgdelay[i], losspk[i], jitter[i] = "-", "-", "-", "-", "-"
 		}
 
+		// 优先尝试嵌入式 TSDB(需开启且覆盖查询起点, 或显式 ?store=tsdb); 否则无缝回退 SQLite
+		storeParam := strings.ToLower(strings.TrimSpace(r.FormValue("store")))
+		servedByTSDB := false
+		if storeParam != "sqlite" && (storeParam == "tsdb" || tsdb.ReadEnabled()) {
+			if st := tsdb.Default(); st != nil && (storeParam == "tsdb" || st.Covers(timeStart)) {
+				if buckets, pts, err := st.QueryAgg(tableip, timeStart, timeEnd, step); err == nil && len(buckets) == cnt && (storeParam == "tsdb" || pts > 0) {
+					for i, b := range buckets {
+						aggs[i] = agg{
+							maxV: b.MaxV, minV: b.MinV, sumAvg: b.SumAvg, sumLoss: b.SumLoss, sumJit: b.SumJit,
+							nMax: b.NMax, nMin: b.NMin, nAvg: b.NAvg, nLoss: b.NLoss, nJit: b.NJit,
+						}
+					}
+					servedByTSDB = true
+					w.Header().Set("X-PingMesh-Store", "tsdb")
+				}
+			}
+		}
+
 		// 步长为 5 分钟整数倍时读汇总表(一年跨度约 10 万行), 否则读原始 10 秒样本
-		if step%g.RollupBucketSec == 0 && g.RollupCovers(timeStartStr) {
+		if servedByTSDB {
+			// 已由 TSDB 完成聚合
+		} else if step%g.RollupBucketSec == 0 && g.RollupCovers(timeStartStr) {
+			w.Header().Set("X-PingMesh-Store", "sqlite-rollup")
 			rrows, err := g.Db.QueryContext(r.Context(), "SELECT bucket, n, n_ok, sum_avg, max_max, min_min, sum_loss, sum_jit FROM pinglog_5m WHERE target = ? AND bucket >= ? AND bucket <= ?", tableip, timeStartStr, timeEndStr)
 			if err != nil {
 				seelog.Error("[func:/api/ping.json] rollup query ", err)
@@ -177,6 +199,7 @@ func configApiRoutes() {
 			}
 			rrows.Close()
 		} else {
+			w.Header().Set("X-PingMesh-Store", "sqlite")
 			querySql := "SELECT logtime,maxdelay,mindelay,avgdelay,losspk,ifnull(jitter,0) FROM pinglog where target=? and logtime between ? and ?"
 			rows, err := g.Db.Query(querySql, tableip, timeStartStr, timeEndStr)
 			seelog.Debug("[func:/api/ping.json] Query ", querySql, " step=", step, " points=", cnt)

@@ -9,6 +9,7 @@ import (
 
 	"github.com/zenlenet/pingmesh/src/funcs"
 	"github.com/zenlenet/pingmesh/src/g"
+	"github.com/zenlenet/pingmesh/src/tsdb"
 )
 
 var processStart = time.Now()
@@ -121,6 +122,28 @@ func writeMetrics(b *strings.Builder) {
 	// 告警
 	mHelp(b, "pingmesh_alert_open_events", "当前未恢复告警事件数", "gauge")
 	mGauge(b, "pingmesh_alert_open_events", float64(funcs.OpenEventCount()))
+
+	// 嵌入式时序库(TSDB)
+	st := tsdb.Default()
+	mHelp(b, "pingmesh_tsdb_enabled", "嵌入式时序库是否已启用", "gauge")
+	mGauge(b, "pingmesh_tsdb_enabled", bool01(st != nil))
+	if st != nil {
+		ts := st.Stats()
+		mHelp(b, "pingmesh_tsdb_writes_total", "TSDB 累计写入样本数", "counter")
+		mGauge(b, "pingmesh_tsdb_writes_total", float64(ts.Writes))
+		mHelp(b, "pingmesh_tsdb_write_errors_total", "TSDB 写入错误次数", "counter")
+		mGauge(b, "pingmesh_tsdb_write_errors_total", float64(ts.WriteErrors))
+		mHelp(b, "pingmesh_tsdb_reads_total", "TSDB 累计查询次数", "counter")
+		mGauge(b, "pingmesh_tsdb_reads_total", float64(ts.Reads))
+		mHelp(b, "pingmesh_tsdb_fast_skips_total", "TSDB 长周期零解压快路径命中次数", "counter")
+		mGauge(b, "pingmesh_tsdb_fast_skips_total", float64(ts.FastSkips))
+		mHelp(b, "pingmesh_tsdb_blocks", "TSDB 磁盘分区块文件数", "gauge")
+		mGauge(b, "pingmesh_tsdb_blocks", float64(ts.Blocks))
+		mHelp(b, "pingmesh_tsdb_bytes", "TSDB 磁盘占用字节", "gauge")
+		mGauge(b, "pingmesh_tsdb_bytes", float64(ts.Bytes))
+		mHelp(b, "pingmesh_tsdb_head_samples", "TSDB 内存 Head 缓冲样本数", "gauge")
+		mGauge(b, "pingmesh_tsdb_head_samples", float64(ts.HeadSamples))
+	}
 
 	// Go 运行时
 	var ms runtime.MemStats

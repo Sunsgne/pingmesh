@@ -11,6 +11,7 @@ import (
 	"github.com/cihub/seelog"
 	"github.com/zenlenet/pingmesh/src/g"
 	"github.com/zenlenet/pingmesh/src/nettools"
+	"github.com/zenlenet/pingmesh/src/tsdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -386,4 +387,26 @@ func PingStorageBatch(batch []targetResult, start time.Time) {
 		return
 	}
 	seelog.Debug("[func:PingStorageBatch] (", logtime, ") stored ", len(batch), " targets in one tx")
+
+	// 双写嵌入式时序库(不持 SQLite 锁, 失败不影响主链路与告警)
+	if st := tsdb.Default(); st != nil {
+		alignedTs := g.AlignUnixProbe(start.Unix())
+		pts := make([]tsdb.Point, 0, len(batch))
+		for _, r := range batch {
+			pts = append(pts, tsdb.Point{
+				Target: r.Addr,
+				Sample: tsdb.Sample{
+					Ts:       alignedTs,
+					MaxDelay: r.Stat.MaxDelay,
+					MinDelay: r.Stat.MinDelay,
+					AvgDelay: r.Stat.AvgDelay,
+					LossPk:   r.Stat.LossPk,
+					Jitter:   r.Stat.Jitter,
+				},
+			})
+		}
+		if err := st.AppendBatch(pts); err != nil {
+			seelog.Error("[func:PingStorageBatch] tsdb append ", err)
+		}
+	}
 }
