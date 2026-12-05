@@ -238,6 +238,22 @@ export default function PingChartDialog({ chart, onClose }) {
           {(loading || revLoading || diagLoading) && <Spinner />}
         </Stack>
 
+        {tab === 'fwd' && fwdSum && (
+          <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 1, mb: 2, '@media (max-width:600px)': { gridTemplateColumns: 'repeat(3, 1fr)' } }}>
+            {[
+              ['均值延迟', `${fmtMs(fwdSum.avgDelay)} ms`, palette.primary],
+              ['峰值延迟', `${fmtMs(fwdSum.maxDelay)} ms`, palette.primary2],
+              ['平均丢包', `${fwdSum.avgLoss.toFixed(2)} %`, fwdSum.avgLoss > 0 ? palette.yellow : palette.green],
+              ['峰值丢包', `${fwdSum.maxLoss.toFixed(1)} %`, fwdSum.maxLoss >= 5 ? palette.red : fwdSum.maxLoss > 0 ? palette.yellow : palette.green],
+              ['采样点数', `${fwdSum.points}`, palette.text2],
+            ].map(([k, v, c]) => (
+              <Box key={k} sx={{ p: '8px 12px', borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbff' }}>
+                <Typography sx={{ fontSize: 11, color: palette.text3 }}>{k}</Typography>
+                <Typography sx={{ fontSize: 16, fontWeight: 800, fontFamily: mono, color: c, lineHeight: 1.2, mt: 0.25 }}>{v}</Typography>
+              </Box>
+            ))}
+          </Box>
+        )}
         {tab === 'fwd' && (
           <Box sx={{ height: 420, minHeight: 260, '@media (max-width:900px)': { height: 300 }, '@media (max-width:480px)': { height: 260 } }}>
             <EChart ref={chartRef} option={option} onEvents={onEvents} height="100%" initOpts={{ renderer: 'canvas', useDirtyRect: true }} />

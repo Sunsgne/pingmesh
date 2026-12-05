@@ -280,8 +280,20 @@ export default function Topology({ config: cfg }) {
               </EmptyState>
             </Box>
           ) : (
-            <Box sx={chartBoxSx}>
-              <EChart option={option} notMerge={false} height="100%" onEvents={onEvents} />
+            <Box sx={{ ...chartBoxSx, position: 'relative' }}>
+              <Box component="svg" viewBox="0 0 400 400" preserveAspectRatio="xMidYMid meet" aria-hidden
+                sx={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', opacity: 0.5 }}>
+                {[60, 100, 140, 178].map((r) => (
+                  <circle key={r} cx={200} cy={200} r={r} fill="none" stroke="#e2e8f0" strokeWidth={1} />
+                ))}
+                {Array.from({ length: 12 }).map((_, k) => {
+                  const a = (k * 30 - 90) * (Math.PI / 180);
+                  return <line key={k} x1={200} y1={200} x2={200 + 178 * Math.cos(a)} y2={200 + 178 * Math.sin(a)} stroke="#eef2f7" strokeWidth={1} />;
+                })}
+              </Box>
+              <Box sx={{ position: 'relative', height: '100%' }}>
+                <EChart option={option} notMerge={false} height="100%" onEvents={onEvents} />
+              </Box>
             </Box>
           )}
           {!empty && overlayText && (

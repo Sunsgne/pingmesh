@@ -1,11 +1,16 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
 import { Box, Button, Checkbox, GlobalStyles, Switch, TextField, ThemeProvider, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
+import { keyframes } from '@mui/system';
 import { Badge, EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
 import PingChartDialog from '../components/PingChartDialog';
+import HealthRadar from '../components/HealthRadar';
 import { useToast } from '../components/Feedback';
 import { delayLevel, delayRisePct, dlocal, fmtMs, fromInputTime, getJSON, meshQueryString, nodeName, proxyMeshUrl, runPool, sourceNodes } from '../api';
 import { diagnoseMatrixCells } from '../matrixDiagnose';
+import { buildRadarModel } from '../radar';
 import { mono, palette, shadowLg } from '../theme';
+
+const cellPulse = keyframes`0%,100%{box-shadow:0 0 0 0 rgba(244,63,94,.55)}50%{box-shadow:0 0 0 4px rgba(244,63,94,0)}`;
 
 const MOBILE = '@media (max-width:900px)';
 const WINDOWS = [
@@ -196,7 +201,8 @@ const meshSx = {
   '& .mesh-l0, & .mesh-l1': { background: '#10b981' },
   '& .mesh-l2': { background: '#fbbf24', color: '#78350f' },
   '& .mesh-l3': { background: '#fb923c', color: '#7c2d12' },
-  '& .mesh-l4': { background: '#f43f5e' },
+  // 严重格(≥30% 升高 / ≥50% 丢包)持续脉冲辉光, 一眼抓住最痛的点
+  '& .mesh-l4': { background: '#f43f5e', animation: `${cellPulse} 1.8s ease-in-out infinite` },
   // 矩阵故障点聚焦高亮
   '& .mesh-cell.dim': { opacity: 0.22, filter: 'grayscale(0.35)' },
   '& .mesh-cell.hl': { boxShadow: '0 0 0 2px #fff, 0 0 0 4px #ef4444', zIndex: 4 },
@@ -265,6 +271,9 @@ export default function Pingmesh({ config }) {
   const [focusIdx, setFocusIdx] = useState(-1);
   const [badRowsOnly, setBadRowsOnly] = useState(false);
   const [nodeFilter, setNodeFilter] = useState('');
+  const [showRadar, setShowRadar] = useState(() => {
+    try { return localStorage.getItem('mesh-radar') !== '0'; } catch (e) { return true; }
+  });
 
   const rootRef = useRef(null);
   const wrapRef = useRef(null);
@@ -512,6 +521,22 @@ export default function Pingmesh({ config }) {
     return diagnoseMatrixCells(cells);
   }, [rendered, allSources, allTargets, meshData, cfg]);
 
+  // 声呐雷达模型: 全网探测源血条 + 异常脉络（始终基于全量数据, 不受筛选影响）
+  const radar = useMemo(
+    () => (rendered && allSources.length > 0 ? buildRadarModel(cfg, meshData, allSources) : null),
+    [rendered, allSources, meshData, cfg],
+  );
+
+  const toggleRadar = () => setShowRadar((v) => {
+    const next = !v;
+    try { localStorage.setItem('mesh-radar', next ? '1' : '0'); } catch (e) { /* 隐私模式 */ }
+    return next;
+  });
+  const pickRadar = (addr) => {
+    setNodeFilter((cur) => (cur === addr ? '' : addr));
+    setBadRowsOnly(false);
+  };
+
   // 过滤后真正渲染的行列（支持关键词筛选与「仅异常行列」）
   const { sources, targets } = useMemo(() => {
     let srcs = allSources;
@@ -637,6 +662,48 @@ export default function Pingmesh({ config }) {
           <Box component="span" sx={{ alignSelf: 'center' }}>{loading && <Spinner />}</Box>
         </Box>
       </Panel>
+
+      {radar && (
+        <Box sx={{
+          mb: 2, borderRadius: '16px', overflow: 'hidden',
+          background: 'radial-gradient(130% 130% at 50% 0%, #0f1b38 0%, #0a1222 60%, #070d1c 100%)',
+          border: '1px solid #16233f', boxShadow: '0 14px 40px rgba(7,13,28,.35)',
+        }}>
+          <Box sx={{
+            display: 'flex', alignItems: 'center', gap: 1.25, px: 2.25, py: 1.5, flexWrap: 'wrap',
+            borderBottom: showRadar ? '1px solid #16233f' : 'none',
+          }}>
+            <Box component="span" sx={{ fontSize: 14.5, fontWeight: 700, color: '#e2e8f0', display: 'inline-flex', alignItems: 'center', gap: 0.75 }}>
+              <Box component="span" sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: radar.stats.bad + radar.stats.offline > 0 ? '#f43f5e' : '#34d399', boxShadow: `0 0 8px ${radar.stats.bad + radar.stats.offline > 0 ? '#f43f5e' : '#34d399'}` }} />
+              全网态势声呐
+            </Box>
+            <Box component="span" sx={{ fontSize: 12, color: '#93a3c4' }}>
+              {radar.stats.bad + radar.stats.offline > 0
+                ? `扫描到 ${radar.stats.bad + radar.stats.offline} 处异常 · 越靠近核心越危险 · 点击血条在矩阵中定位`
+                : `${radar.stats.nodes} 探针 · ${radar.stats.links} 链路全部健康`}
+            </Box>
+            <Box sx={{ flex: 1 }} />
+            <Button size="small" variant="text" onClick={toggleRadar}
+              sx={{ color: '#93a3c4', fontSize: 12, minWidth: 0, '&:hover': { color: '#e2e8f0', bgcolor: 'rgba(255,255,255,.06)' } }}>
+              {showRadar ? '收起 ▴' : '展开 ▾'}
+            </Button>
+          </Box>
+          {showRadar && (
+            <Box sx={{ p: '10px 16px 18px' }}>
+              <HealthRadar cfg={cfg} blips={radar.blips} arcs={radar.arcs} stats={radar.stats}
+                onPick={pickRadar} activeAddr={nodeFilter} height={360} />
+              <Box sx={{ display: 'flex', justifyContent: 'center', flexWrap: 'wrap', gap: '8px 18px', mt: 1, fontSize: 11.5, color: '#93a3c4' }}>
+                {[['#22d3ee', '正常'], ['#fbbf24', '轻度'], ['#fb923c', '中度'], ['#f43f5e', '严重 / 离线']].map(([c, t]) => (
+                  <Box key={t} component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
+                    <Box component="span" sx={{ width: 9, height: 9, borderRadius: '50%', bgcolor: c, boxShadow: `0 0 6px ${c}` }} />
+                    {t}
+                  </Box>
+                ))}
+              </Box>
+            </Box>
+          )}
+        </Box>
+      )}
 
       <Panel
         title="Pingmesh"
