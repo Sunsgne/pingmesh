@@ -73,13 +73,17 @@ func isMeshHost(host string) bool {
 	if host == "127.0.0.1" || host == "localhost" || host == "::1" {
 		return true
 	}
-	if g.Cfg.Addr != "" && strings.EqualFold(host, g.Cfg.Addr) {
+	g.CfgLock.RLock()
+	selfAddr := g.Cfg.Addr
+	authAgents := g.AuthAgentIpMap
+	g.CfgLock.RUnlock()
+	if selfAddr != "" && strings.EqualFold(host, selfAddr) {
 		return true
 	}
-	if g.AuthAgentIpMap != nil && g.AuthAgentIpMap[host] {
+	if authAgents != nil && authAgents[host] {
 		return true
 	}
-	for _, m := range g.Cfg.Network {
+	for _, m := range g.SnapshotNetwork() {
 		if m.Addr != "" && strings.EqualFold(host, m.Addr) {
 			return true
 		}

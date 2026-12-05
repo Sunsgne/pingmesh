@@ -136,6 +136,76 @@ func configOpsRoutes() {
 		renderOk(w, nil)
 	})
 
+	// 主节点事件级确认: 直接停止该事件在主节点上的持续提醒(24h)
+	http.HandleFunc("/api/alertevent/ack.json", func(w http.ResponseWriter, r *http.Request) {
+		if !AuthAdmin(r) {
+			deny(w)
+			return
+		}
+		r.ParseForm()
+		id := r.FormValue("id")
+		from := r.FormValue("from")
+		target := r.FormValue("target")
+		reason := r.FormValue("reason")
+		by := actorName(r)
+		if id != "" {
+			if err := funcs.AckEventByID(id, by, reason); err != nil {
+				renderErr(w, err.Error())
+				return
+			}
+			seelog.Info("[func:/api/alertevent/ack.json] ack event #", id, " by ", by, " reason: ", reason)
+			renderOk(w, nil)
+			return
+		}
+		if from != "" && target != "" {
+			n := funcs.AckEventsForLink(from, target, by, reason)
+			seelog.Info("[func:/api/alertevent/ack.json] ack link ", from, "->", target, " matched=", n, " by ", by)
+			renderOk(w, map[string]interface{}{"matched": n})
+			return
+		}
+		renderErr(w, "参数错误: 需要事件 id 或 from+target")
+	})
+
+	// 主节点全局屏蔽管理(action=list|add|del): 全网生效并同步至备机，无需逐个 Agent 配置
+	http.HandleFunc("/api/globalmute.json", func(w http.ResponseWriter, r *http.Request) {
+		if !AuthData(r) {
+			deny(w)
+			return
+		}
+		r.ParseForm()
+		action := r.FormValue("action")
+		if action == "add" || action == "del" {
+			if !AuthAdmin(r) {
+				deny(w)
+				return
+			}
+		}
+		switch action {
+		case "add":
+			target := r.FormValue("target")
+			reason := r.FormValue("reason")
+			by := actorName(r)
+			minutes, _ := strconv.Atoi(r.FormValue("minutes"))
+			until, err := funcs.AddGlobalMute(target, reason, by, minutes)
+			if err != nil {
+				renderErr(w, err.Error())
+				return
+			}
+			seelog.Info("[func:/api/globalmute.json] global mute ", target, " until ", until, " by ", by, " reason: ", reason)
+			renderOk(w, map[string]interface{}{"muteduntil": until})
+		case "del":
+			target := r.FormValue("target")
+			if err := funcs.DelGlobalMute(target); err != nil {
+				renderErr(w, err.Error())
+				return
+			}
+			seelog.Info("[func:/api/globalmute.json] global unmute ", target)
+			renderOk(w, nil)
+		default:
+			renderOk(w, map[string]interface{}{"mutes": funcs.ListGlobalMutes()})
+		}
+	})
+
 	// 告警判定诊断: 解释某条链路当前为什么告警/不告警
 	http.HandleFunc("/api/alertdiag.json", func(w http.ResponseWriter, r *http.Request) {
 		if !AuthData(r) {
@@ -144,8 +214,9 @@ func configOpsRoutes() {
 		}
 		r.ParseForm()
 		target := r.FormValue("target")
+		self := g.SnapshotSelfCfg()
 		var rule map[string]string
-		for _, t := range g.SelfCfg.Topology {
+		for _, t := range self.Topology {
 			if t["Addr"] == target {
 				rule = t
 				break
@@ -157,18 +228,22 @@ func configOpsRoutes() {
 		}
 		sec, _ := strconv.Atoi(rule["Thdchecksec"])
 		occ, _ := strconv.Atoi(rule["Thdoccnum"])
-		since := time.Unix(time.Now().Unix()-int64(sec), 0).Format("2006-01-02 15:04")
+		// 与 CheckAlertStatus / evalRuleWindow 统一使用秒级时间窗口，避免临界点计数错位
+		since := time.Now().Add(-time.Duration(sec) * time.Second).Format("2006-01-02 15:04:05")
+		thdD, _ := strconv.ParseFloat(rule["Thdavgdelay"], 64)
+		thdL, _ := strconv.ParseFloat(rule["Thdloss"], 64)
+		thdJ, _ := strconv.ParseFloat(rule["Thdjitter"], 64)
 		var total, badDelay, badLoss, badJitter, bad int
 		row := g.Db.QueryRow(`select count(1),
-			sum(case when cast(avgdelay as double) >= cast(? as double) then 1 else 0 end),
-			sum(case when cast(losspk as double) >= cast(? as double) then 1 else 0 end),
-			sum(case when ? != '' and cast(ifnull(jitter,0) as double) >= cast(? as double) then 1 else 0 end),
-			sum(case when cast(avgdelay as double) >= cast(? as double)
-				or cast(losspk as double) >= cast(? as double)
-				or (? != '' and cast(ifnull(jitter,0) as double) >= cast(? as double)) then 1 else 0 end)
+			ifnull(sum(case when ? > 0 and cast(avgdelay as double) >= ? then 1 else 0 end), 0),
+			ifnull(sum(case when ? > 0 and cast(losspk as double) >= ? then 1 else 0 end), 0),
+			ifnull(sum(case when ? > 0 and cast(ifnull(jitter,0) as double) >= ? then 1 else 0 end), 0),
+			ifnull(sum(case when (? > 0 and cast(avgdelay as double) >= ?)
+				or (? > 0 and cast(losspk as double) >= ?)
+				or (? > 0 and cast(ifnull(jitter,0) as double) >= ?) then 1 else 0 end), 0)
 			from pinglog where logtime >= ? and target = ?`,
-			rule["Thdavgdelay"], rule["Thdloss"], rule["Thdjitter"], rule["Thdjitter"],
-			rule["Thdavgdelay"], rule["Thdloss"], rule["Thdjitter"], rule["Thdjitter"],
+			thdD, thdD, thdL, thdL, thdJ, thdJ,
+			thdD, thdD, thdL, thdL, thdJ, thdJ,
 			since, target)
 		row.Scan(&total, &badDelay, &badLoss, &badJitter, &bad)
 		muted := false
@@ -260,7 +335,7 @@ func asnLookup(ip string) (asnInfo, bool) {
 	}
 	asnCacheMu.Unlock()
 
-	client := http.Client{Timeout: 6 * time.Second}
+	client := g.NewHTTPClient(6 * time.Second)
 	resp, err := client.Get("https://stat.ripe.net/data/prefix-overview/data.json?resource=" + ip)
 	if err != nil {
 		seelog.Error("[func:asnLookup] ", err)
@@ -287,4 +362,14 @@ func asnLookup(ip string) (asnInfo, bool) {
 	asnCache[ip] = info
 	asnCacheMu.Unlock()
 	return info, info.Asn != 0
+}
+
+func pruneAsnCache() {
+	asnCacheMu.Lock()
+	for k, c := range asnCache {
+		if time.Since(c.at) >= 24*time.Hour {
+			delete(asnCache, k)
+		}
+	}
+	asnCacheMu.Unlock()
 }

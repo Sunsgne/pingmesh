@@ -3,7 +3,6 @@ package funcs
 import (
 	"encoding/json"
 	"io"
-	"net/http"
 	"strconv"
 	"sync"
 	"sync/atomic"
@@ -36,31 +35,42 @@ type AlertHealthSnapshot struct {
 	Links    map[string]AlertLinkHealth `json:"links"`
 }
 
-// LocalAlertHealth 本节点根据本地 pinglog 生成健康快照(信息收集节点侧)
+// LocalAlertHealth 本节点根据本地 pinglog 生成健康快照(信息收集节点侧)。
+// 每目标仅执行一次 SQLite 查询(evalRuleWindow)，同时产出健康判定与峰值统计。
 func LocalAlertHealth() AlertHealthSnapshot {
+	self := g.SnapshotSelfCfg()
+	netMap := g.SnapshotNetwork()
+	g.CfgLock.RLock()
+	cfgAddr, cfgName := g.Cfg.Addr, g.Cfg.Name
+	g.CfgLock.RUnlock()
 	out := AlertHealthSnapshot{
-		From:     g.Cfg.Addr,
-		FromName: g.Cfg.Name,
+		From:     cfgAddr,
+		FromName: cfgName,
 		Links:    map[string]AlertLinkHealth{},
 	}
-	for _, v := range g.SelfCfg.Topology {
+	for _, v := range self.Topology {
 		addr := v["Addr"]
-		if addr == "" || addr == g.SelfCfg.Addr {
+		if addr == "" || addr == self.Addr {
 			continue
 		}
-		ok := CheckAlertStatus(v)
+		ok, b := evalRuleWindow(addr, v)
 		h := AlertLinkHealth{
-			OK:    ok,
-			Muted: IsMuted(addr),
-			Name:  v["Name"],
+			OK:         ok,
+			Muted:      IsMuted(addr),
+			Name:       v["Name"],
+			AvgDelay:   b.MeanDelay,
+			Loss:       b.MeanLoss,
+			Jitter:     b.MeanJitter,
+			PeakDelay:  b.DelayMax,
+			PeakLoss:   b.LossMax,
+			PeakJitter: b.JitterMax,
+			DelayHits:  b.DelayN,
+			LossHits:   b.LossN,
+			JitterHits: b.JitterN,
 		}
-		if n, has := g.Cfg.Network[addr]; has && n.Name != "" {
+		if n, has := netMap[addr]; has && n.Name != "" {
 			h.Name = n.Name
 		}
-		b := windowBreach(addr, v)
-		h.AvgDelay, h.Loss, h.Jitter = b.MeanDelay, b.MeanLoss, b.MeanJitter
-		h.PeakDelay, h.PeakLoss, h.PeakJitter = b.DelayMax, b.LossMax, b.JitterMax
-		h.DelayHits, h.LossHits, h.JitterHits = b.DelayN, b.LossN, b.JitterN
 		if b.Samples == 0 {
 			if avg, loss, jitter, has := recentStat(addr, 15); has {
 				h.AvgDelay, h.Loss, h.Jitter = avg, loss, jitter
@@ -73,10 +83,11 @@ func LocalAlertHealth() AlertHealthSnapshot {
 
 func fetchAlertHealth(endpoint string, timeout time.Duration) (AlertHealthSnapshot, bool) {
 	snap := AlertHealthSnapshot{Links: map[string]AlertLinkHealth{}}
-	client := http.Client{Timeout: timeout}
+	client := g.NewHTTPClient(timeout)
+	pwd := g.GetPassword()
 	// 优先新接口; 旧 Agent 回退到 topology.json
 	url := "http://" + endpoint + "/api/alerthealth.json"
-	resp, err := client.Get(g.SignURL(url, g.Cfg.Password))
+	resp, err := client.Get(g.SignURL(url, pwd))
 	if err != nil {
 		// 网络不通时直接判不可达; 再试 topology.json 只会把一次巡检的耗时翻倍
 		return snap, false
@@ -90,7 +101,7 @@ func fetchAlertHealth(endpoint string, timeout time.Duration) (AlertHealthSnapsh
 		return snap, true
 	}
 	url = "http://" + endpoint + "/api/topology.json"
-	resp2, err := client.Get(g.SignURL(url, g.Cfg.Password))
+	resp2, err := client.Get(g.SignURL(url, pwd))
 	if err != nil {
 		return snap, false
 	}
@@ -110,18 +121,25 @@ func fetchAlertHealth(endpoint string, timeout time.Duration) (AlertHealthSnapsh
 }
 
 func nodeHTTPEndpoint(addr string) string {
-	return addr + ":" + strconv.Itoa(g.Cfg.Port)
+	g.CfgLock.RLock()
+	port := g.Cfg.Port
+	g.CfgLock.RUnlock()
+	return addr + ":" + strconv.Itoa(port)
 }
 
-func topologyRule(member g.NetworkMember, target string) map[string]string {
+func topologyRule(member g.NetworkMember, target string, netMap map[string]g.NetworkMember) map[string]string {
 	for _, t := range member.Topology {
 		if t["Addr"] == target {
-			return t
+			cp := make(map[string]string, len(t))
+			for k, v := range t {
+				cp[k] = v
+			}
+			return cp
 		}
 	}
 	// 兜底: 用目标名构造最小规则, 便于通知文案
 	name := target
-	if n, ok := g.Cfg.Network[target]; ok && n.Name != "" {
+	if n, ok := netMap[target]; ok && n.Name != "" {
 		name = n.Name
 	}
 	return map[string]string{
@@ -141,6 +159,19 @@ func masterIncidentKey(from, to string) string {
 var (
 	masterAlertMu     sync.Mutex
 	masterAlertStatus = map[string]bool{} // key=from|to, true=正常
+
+	// 探针节点失联状态跟踪（仅 MasterAlertSweep 单协程读写）
+	probeSeenOnline   = map[string]bool{}
+	probeDownStreak   = map[string]int{}
+	probeUpSince      = map[string]time.Time{}
+	probeAlerted      = map[string]bool{}
+)
+
+const (
+	// 连续 3 轮(~30s)无法访问探针采集接口才判定探针离线，过滤偶发网络抖动
+	probeDownThreshold = 3
+	// 探针恢复可达满 1 分钟才结单恢复
+	probeRecoveryHold = 1 * time.Minute
 )
 
 func masterGetStatus(key string) (bool, bool) {
@@ -197,18 +228,24 @@ func MasterAlertSweep() {
 	}
 	defer atomic.StoreInt32(&sweepRunning, 0)
 	seelog.Debug("[func:MasterAlertSweep] starting cluster alert sweep")
-	remindMin := g.Cfg.Base["Remindmin"]
+	remindMin := g.GetBaseInt("Remindmin")
+	netMap := g.SnapshotNetwork()
+	g.CfgLock.RLock()
+	selfAddr := g.Cfg.Addr
+	g.CfgLock.RUnlock()
 
 	// 并行拉取各节点快照(串行时每个不可达节点要等满超时, 两三个节点断开一轮就超过 10 秒)
 	results := map[string]sweepResult{}
 	var resMu sync.Mutex
 	var wg sync.WaitGroup
-	for addr, member := range g.Cfg.Network {
+	for addr, member := range netMap {
 		if !member.Pingmesh {
 			continue
 		}
-		if addr == g.Cfg.Addr {
+		if addr == selfAddr {
+			resMu.Lock()
 			results[addr] = sweepResult{LocalAlertHealth(), true}
+			resMu.Unlock()
 			continue
 		}
 		wg.Add(1)
@@ -228,26 +265,53 @@ func MasterAlertSweep() {
 		present: map[string]bool{}, reachable: map[string]bool{},
 		now: now, remind: time.Duration(remindMin) * time.Minute,
 	}
-	for addr, member := range g.Cfg.Network {
+	for addr, member := range netMap {
 		if !member.Pingmesh {
 			continue
 		}
+		delta.present[probeKeyPrefix+addr] = true
 		for _, rule := range member.Topology {
 			if t := rule["Addr"]; t != "" && t != addr {
 				delta.present[masterIncidentKey(addr, t)] = true
 			}
 		}
 	}
-	for addr, member := range g.Cfg.Network {
+	for addr, member := range netMap {
 		if !member.Pingmesh {
 			continue
 		}
 		res := results[addr]
 		snap, ok := res.snap, res.ok
+		pkey := probeKeyPrefix + addr
 		if !ok {
-			seelog.Info("[func:MasterAlertSweep] skip unreachable probe ", member.Name, " (", addr, ")")
+			seelog.Info("[func:MasterAlertSweep] probe unreachable ", member.Name, " (", addr, ")")
+			probeUpSince[addr] = time.Time{}
+			probeDownStreak[addr]++
+			// 曾见过在线且连续不可达满 3 轮，且未被全局屏蔽，才发探针离线告警
+			if probeSeenOnline[addr] && probeDownStreak[addr] >= probeDownThreshold && !probeAlerted[addr] && eventOf(pkey) == "" {
+				if !IsGlobalMuted("", addr) {
+					probeAlerted[addr] = true
+					delta.newProbeBad = append(delta.newProbeBad, probeDownNotice{Addr: addr, Name: member.Name})
+				}
+			}
 			continue
 		}
+		// 探针可达：记录基线在线，并结算可能的探针离线恢复
+		probeSeenOnline[addr] = true
+		probeDownStreak[addr] = 0
+		if probeAlerted[addr] || eventOf(pkey) != "" {
+			if probeUpSince[addr].IsZero() {
+				probeUpSince[addr] = now
+			}
+			if recoveryHoldElapsed(probeUpSince[addr], now, probeRecoveryHold) {
+				probeAlerted[addr] = false
+				probeUpSince[addr] = time.Time{}
+				delta.recovered = append(delta.recovered, pkey)
+			}
+		} else {
+			probeUpSince[addr] = time.Time{}
+		}
+
 		delta.reachable[addr] = true
 		if snap.FromName == "" {
 			snap.FromName = member.Name
@@ -269,6 +333,7 @@ func MasterAlertSweep() {
 			key := masterIncidentKey(addr, target)
 			old, haskey := masterGetStatus(key)
 			healthy := h.OK
+			muted := h.Muted || IsGlobalMuted(addr, target)
 			st := incidentOf(key)
 			l := g.AlertLog{
 				Fromname:   snap.FromName,
@@ -280,7 +345,7 @@ func MasterAlertSweep() {
 			if l.Targetname == "" {
 				l.Targetname = rule["Name"]
 			}
-			r := topologyRule(member, target)
+			r := topologyRule(member, target, netMap)
 			for k, v := range rule {
 				if v != "" {
 					r[k] = v
@@ -329,13 +394,13 @@ func MasterAlertSweep() {
 				masterSetStatus(key, false)
 				st.BadSince = now
 				st.AckedUntil = time.Time{}
-				if h.Muted {
+				if muted {
 					st.MutedSkip = true
 					seelog.Info("[func:MasterAlertSweep] ", key, " muted, notification skipped")
 				} else {
 					startEvent = true
 				}
-			} else if h.Muted {
+			} else if muted {
 				st.MutedSkip = true
 			} else if st.MutedSkip && eventOf(key) == "" {
 				// 屏蔽结束仍故障：这时才第一次通知，按新事件算，之后也会有对应的恢复

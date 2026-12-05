@@ -72,8 +72,9 @@ func StartAlert() {
 	defer atomic.StoreInt32(&alertRunning, 0)
 	seelog.Debug("[func:StartAlert] ", "starting run AlertCheck ")
 	// 各节点只做本地判定与落库; 邮件/Webhook 统一由代理主节点 MasterAlertSweep 发送
-	for _, v := range g.SelfCfg.Topology {
-		if v["Addr"] == g.SelfCfg.Addr {
+	self := g.SnapshotSelfCfg()
+	for _, v := range self.Topology {
+		if v["Addr"] == self.Addr {
 			continue
 		}
 		old, haskey := g.AlertStatus[v["Addr"]]
@@ -110,9 +111,10 @@ func IsMuted(target string) bool {
 }
 
 func newAlertLog(v map[string]string) g.AlertLog {
+	self := g.SnapshotSelfCfg()
 	l := g.AlertLog{}
-	l.Fromname = g.SelfCfg.Name
-	l.Fromip = g.SelfCfg.Addr
+	l.Fromname = self.Name
+	l.Fromip = self.Addr
 	l.Logtime = time.Unix(time.Now().Unix(), 0).Format("2006-01-02 15:04")
 	l.Targetname = v["Name"]
 	l.Targetip = v["Addr"]
@@ -164,28 +166,31 @@ func ClassifyAlert(fromIP, targetIP string, rule map[string]string, avg, loss, j
 type WindowBreach struct {
 	DelayMax, LossMax, JitterMax    float64
 	DelayN, LossN, JitterN          int
+	BadN                            int
 	MeanDelay, MeanLoss, MeanJitter float64
 	Samples                         int
 }
 
-func windowBreach(target string, rule map[string]string) WindowBreach {
-	var b WindowBreach
+// evalRuleWindow 单次 SQLite 查询同时完成窗口健康判定与越界统计(替代原先 CheckAlertStatus + windowBreach 两遍扫描)。
+func evalRuleWindow(target string, rule map[string]string) (ok bool, b WindowBreach) {
 	if g.Db == nil || target == "" {
-		return b
+		return true, b
 	}
 	sec, _ := strconv.Atoi(rule["Thdchecksec"])
 	if sec <= 0 {
 		sec = 60
 	}
+	occ, _ := strconv.Atoi(rule["Thdoccnum"])
 	since := time.Now().Add(-time.Duration(sec) * time.Second).Format("2006-01-02 15:04:05")
 	thdD, _ := strconv.ParseFloat(rule["Thdavgdelay"], 64)
 	thdL, _ := strconv.ParseFloat(rule["Thdloss"], 64)
 	thdJ, _ := strconv.ParseFloat(rule["Thdjitter"], 64)
-	hasJ := strings.TrimSpace(rule["Thdjitter"]) != ""
+	hasJ := strings.TrimSpace(rule["Thdjitter"]) != "" && thdJ > 0
 	rows, err := g.Db.Query(`SELECT ifnull(avgdelay,0), ifnull(losspk,0), ifnull(jitter,0) FROM pinglog WHERE target = ? AND logtime >= ?`, target, since)
 	if err != nil {
-		seelog.Error("[func:windowBreach] ", err)
-		return b
+		// 数据库出错视为状态未知(返回 true)，避免引发全网误报风暴
+		seelog.Error("[func:evalRuleWindow] ", err)
+		return true, b
 	}
 	defer rows.Close()
 	var sumD, sumL, sumJ float64
@@ -198,23 +203,30 @@ func windowBreach(target string, rule map[string]string) WindowBreach {
 		sumD += d
 		sumL += l
 		sumJ += j
+		hit := false
 		if thdD > 0 && d >= thdD {
 			b.DelayN++
+			hit = true
 			if d > b.DelayMax {
 				b.DelayMax = d
 			}
 		}
 		if thdL > 0 && l >= thdL {
 			b.LossN++
+			hit = true
 			if l > b.LossMax {
 				b.LossMax = l
 			}
 		}
 		if hasJ && j >= thdJ {
 			b.JitterN++
+			hit = true
 			if j > b.JitterMax {
 				b.JitterMax = j
 			}
+		}
+		if hit {
+			b.BadN++
 		}
 	}
 	if b.Samples > 0 {
@@ -222,6 +234,14 @@ func windowBreach(target string, rule map[string]string) WindowBreach {
 		b.MeanLoss = sumL / float64(b.Samples)
 		b.MeanJitter = sumJ / float64(b.Samples)
 	}
+	if occ > 0 && b.BadN >= occ {
+		return false, b
+	}
+	return true, b
+}
+
+func windowBreach(target string, rule map[string]string) WindowBreach {
+	_, b := evalRuleWindow(target, rule)
 	return b
 }
 
@@ -345,22 +365,42 @@ func FillAlertClassification(l *g.AlertLog, rule map[string]string) {
 	l.AlertType, l.Reason, l.Tag = classifyBreach(from, l.Targetip, rule, b)
 }
 
+// ruleThresholdClause 构建阈值过滤 SQL 条件：仅纳入 >0 的阈值，避免某项设为 0 时出现 0>=0 永久误报。
+func ruleThresholdClause(v map[string]string) (string, []interface{}) {
+	var conds []string
+	var args []interface{}
+	if d, err := strconv.ParseFloat(strings.TrimSpace(v["Thdavgdelay"]), 64); err == nil && d > 0 {
+		conds = append(conds, "cast(avgdelay as double) >= ?")
+		args = append(args, d)
+	}
+	if l, err := strconv.ParseFloat(strings.TrimSpace(v["Thdloss"]), 64); err == nil && l > 0 {
+		conds = append(conds, "cast(losspk as double) >= ?")
+		args = append(args, l)
+	}
+	if j, err := strconv.ParseFloat(strings.TrimSpace(v["Thdjitter"]), 64); err == nil && j > 0 {
+		conds = append(conds, "cast(ifnull(jitter,0) as double) >= ?")
+		args = append(args, j)
+	}
+	if len(conds) == 0 {
+		return "0=1", nil
+	}
+	return "(" + strings.Join(conds, " OR ") + ")", args
+}
+
 func checkAlertStatusSince(v map[string]string, timeStartStr, timeEndStr string) bool {
-	type Cnt struct {
-		Cnt int
+	clause, targs := ruleThresholdClause(v)
+	if clause == "0=1" {
+		return true
 	}
-	querysql := "SELECT count(1) cnt FROM pinglog where logtime >= ? and target = ? and (cast(avgdelay as double) >= cast(? as double) or cast(losspk as double) >= cast(? as double)"
-	args := []interface{}{timeStartStr, v["Addr"], v["Thdavgdelay"], v["Thdloss"]}
+	var querysql string
+	var args []interface{}
 	if timeEndStr != "" {
-		querysql = "SELECT count(1) cnt FROM pinglog where logtime >= ? and logtime <= ? and target = ? and (cast(avgdelay as double) >= cast(? as double) or cast(losspk as double) >= cast(? as double)"
-		args = []interface{}{timeStartStr, timeEndStr, v["Addr"], v["Thdavgdelay"], v["Thdloss"]}
+		querysql = "SELECT count(1) cnt FROM pinglog WHERE logtime >= ? AND logtime <= ? AND target = ? AND " + clause
+		args = append([]interface{}{timeStartStr, timeEndStr, v["Addr"]}, targs...)
+	} else {
+		querysql = "SELECT count(1) cnt FROM pinglog WHERE logtime >= ? AND target = ? AND " + clause
+		args = append([]interface{}{timeStartStr, v["Addr"]}, targs...)
 	}
-	// 抖动阈值为可选项, 配置后参与告警判定(IPLC/IEPL 场景)
-	if v["Thdjitter"] != "" {
-		querysql += " or cast(ifnull(jitter,0) as double) >= cast(? as double)"
-		args = append(args, v["Thdjitter"])
-	}
-	querysql += ")"
 	rows, err := g.Db.Query(querysql, args...)
 	if err != nil {
 		// 数据库出错 = 状态未知, 不等于链路故障; 返回 false 会在全网刷出告警风暴(还会逐个跑 MTR)
@@ -370,20 +410,19 @@ func checkAlertStatusSince(v map[string]string, timeStartStr, timeEndStr string)
 	defer rows.Close()
 	seelog.Debug("[func:checkAlertStatusSince] ", querysql)
 	for rows.Next() {
-		l := new(Cnt)
-		err := rows.Scan(&l.Cnt)
-		if err != nil {
+		var cnt int
+		if err := rows.Scan(&cnt); err != nil {
 			seelog.Error("[func:checkAlertStatusSince]", err)
 			return true
 		}
 		Thdoccnum, _ := strconv.Atoi(v["Thdoccnum"])
-		// 异常分钟数"达到"触发次数即告警(与界面文案一致)
-		if l.Cnt >= Thdoccnum {
+		// 异常采样点数"达到"触发次数即告警(与界面文案一致)
+		if Thdoccnum > 0 && cnt >= Thdoccnum {
 			return false
 		}
 		return true
 	}
-	return false
+	return true
 }
 
 func CheckAlertStatus(v map[string]string) bool {
@@ -426,15 +465,13 @@ func AlertRangeEvents(v map[string]string, startStr, endStr string, keep int) Al
 	if occ < 1 {
 		occ = 1
 	}
-	q := `SELECT logtime, ifnull(avgdelay,0), ifnull(losspk,0), ifnull(jitter,0) FROM pinglog
-		WHERE target = ? AND logtime >= ? AND logtime <= ?
-		AND (cast(avgdelay as double) >= cast(? as double) OR cast(losspk as double) >= cast(? as double)`
-	args := []interface{}{v["Addr"], startStr, endStr, v["Thdavgdelay"], v["Thdloss"]}
-	if v["Thdjitter"] != "" {
-		q += " OR cast(ifnull(jitter,0) as double) >= cast(? as double)"
-		args = append(args, v["Thdjitter"])
+	clause, targs := ruleThresholdClause(v)
+	if clause == "0=1" {
+		return out
 	}
-	q += ") ORDER BY logtime"
+	q := `SELECT logtime, ifnull(avgdelay,0), ifnull(losspk,0), ifnull(jitter,0) FROM pinglog
+		WHERE target = ? AND logtime >= ? AND logtime <= ? AND ` + clause + ` ORDER BY logtime`
+	args := append([]interface{}{v["Addr"], startStr, endStr}, targs...)
 	rows, err := g.Db.Query(q, args...)
 	if err != nil {
 		seelog.Error("[func:AlertRangeEvents] ", err)
@@ -487,10 +524,17 @@ func AlertStorage(t g.AlertLog) {
 	seelog.Info("[func:AlertStorage] ", "(", t.Logtime, ") AlertStorage on ", t.Targetname, " finish!")
 }
 
+// sanitizeMailHeader 剔除回车换行，防止 SMTP 头部注入
+func sanitizeMailHeader(s string) string {
+	s = strings.ReplaceAll(s, "\r", "")
+	s = strings.ReplaceAll(s, "\n", " ")
+	return strings.TrimSpace(s)
+}
+
 // mailLoginAndFrom 分开 SMTP 登录账号和信头发件人。登录留空时用发件人登录，发件人留空时用登录账号。
 func mailLoginAndFrom(login, from string) (string, string) {
-	login = strings.TrimSpace(login)
-	from = strings.TrimSpace(from)
+	login = sanitizeMailHeader(login)
+	from = sanitizeMailHeader(from)
 	if login == "" {
 		login = from
 	}
@@ -504,6 +548,8 @@ func mailLoginAndFrom(login, from string) (string, string) {
 // user 是 SMTP 登录账号，from 是收件人看到的发件人；两者可以不同。
 func SendMail(user, from, pwd, host, to, subject, body string) error {
 	user, from = mailLoginAndFrom(user, from)
+	to = sanitizeMailHeader(to)
+	subject = sanitizeMailHeader(subject)
 	if len(strings.Split(host, ":")) == 1 {
 		host = host + ":25"
 	}
@@ -512,7 +558,12 @@ func SendMail(user, from, pwd, host, to, subject, body string) error {
 	auth := smtp.PlainAuth("", user, pwd, hostOnly)
 	contentType := "Content-Type: text/html; charset=UTF-8"
 	msg := []byte("To: " + to + "\r\nFrom: " + from + "\r\nSubject: " + subject + "\r\nMIME-Version: 1.0\r\n" + contentType + "\r\n\r\n" + body)
-	sendTo := strings.Split(to, ";")
+	var sendTo []string
+	for _, t := range strings.Split(to, ";") {
+		if t = strings.TrimSpace(t); t != "" {
+			sendTo = append(sendTo, t)
+		}
+	}
 	if port != "465" {
 		return smtp.SendMail(host, auth, from, sendTo, msg)
 	}

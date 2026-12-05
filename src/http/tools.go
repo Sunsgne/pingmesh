@@ -128,6 +128,26 @@ var (
 
 const reachTTL = 12 * time.Second
 
+// pruneToolCaches 清理过期的可达性缓存与工具限频记录，避免长期运行内存增长
+func pruneToolCaches() {
+	reachMu.Lock()
+	for k, c := range reachCache {
+		if time.Since(c.at) > 5*time.Minute {
+			delete(reachCache, k)
+		}
+	}
+	reachMu.Unlock()
+
+	now := int(time.Now().Unix())
+	g.ToolLimitLock.Lock()
+	for k, ts := range g.ToolLimit {
+		if now-ts > 3600 {
+			delete(g.ToolLimit, k)
+		}
+	}
+	g.ToolLimitLock.Unlock()
+}
+
 func reachCheck(host string) map[string]interface{} {
 	reachMu.Lock()
 	if c, ok := reachCache[host]; ok && time.Since(c.at) < reachTTL {

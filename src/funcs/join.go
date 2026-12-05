@@ -71,14 +71,16 @@ func JoinMasterN(master, token, name, addr, group string, attempts int) error {
 		return lastErr
 	}
 	// 注册成功: 统一集群令牌(签名/加密密钥对齐), 切换为 cloud 模式并同步配置
+	endpoint := master + "/api/config.json"
+	g.CfgLock.Lock()
 	g.Cfg.Password = token
 	g.Cfg.Name = name
 	g.Cfg.Addr = addr
-	endpoint := master + "/api/config.json"
 	if g.Cfg.Mode == nil {
 		g.Cfg.Mode = map[string]string{}
 	}
 	g.Cfg.Mode["Endpoint"] = endpoint
+	g.CfgLock.Unlock()
 	if _, err := g.SaveCloudConfig(endpoint); err != nil {
 		return errors.New("拉取主节点配置失败: " + err.Error())
 	}

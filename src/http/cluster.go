@@ -25,17 +25,42 @@ func configClusterRoutes() {
 			return
 		}
 		v := g.LocalVersion()
+		g.CfgLock.RLock()
+		addr, name, modeType := g.Cfg.Addr, g.Cfg.Name, g.Cfg.Mode["Type"]
+		g.CfgLock.RUnlock()
 		RenderJson(w, map[string]interface{}{
-			"addr":      g.Cfg.Addr,
-			"name":      g.Cfg.Name,
+			"addr":      addr,
+			"name":      name,
 			"epoch":     v.Epoch,
 			"epochtime": v.Time,
 			"epochby":   v.By,
 			"conflicts": len(g.ListConflicts()),
-			"mode":      g.Cfg.Mode["Type"],
+			"mode":      modeType,
 			"acting":    g.IsActingMaster(),
 			"userrev":   g.UserRev(),
+			"alertrev":  funcs.AlertStateRev(),
 		})
+	})
+
+	// 告警事件与全局屏蔽同步(节点间): 供备机热备，强制 HMAC 验签 + AES-256-GCM 加密
+	http.HandleFunc("/api/cluster/alertstate.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
+			deny(w)
+			return
+		}
+		payload, err := json.Marshal(funcs.ExportAlertState())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		enc, err := g.EncryptPayload(payload, g.GetPassword())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
+		fmt.Fprintln(w, enc)
 	})
 
 	// 用户表同步(节点间): 登录账户密码随主节点。含 bcrypt 哈希,
@@ -55,7 +80,7 @@ func configClusterRoutes() {
 			"rev":   g.UserRev(),
 			"users": users,
 		})
-		enc, err := g.EncryptPayload(payload, g.Cfg.Password)
+		enc, err := g.EncryptPayload(payload, g.GetPassword())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return

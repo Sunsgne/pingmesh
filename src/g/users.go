@@ -78,10 +78,24 @@ func ListUsersFull() ([]UserFull, error) {
 }
 
 // ReplaceUsers 用主节点同步来的用户表整体替换本地(事务内), 并写入对方版本号。
-// 空列表拒绝执行, 防止把自己锁在门外。
+// 空列表或不含有效管理员时拒绝执行, 防止异常同步包清空本地用户把自己锁在门外。
 func ReplaceUsers(users []UserFull, rev int64) error {
-	if len(users) == 0 {
-		return errors.New("refuse to replace with empty user list")
+	valid := make([]UserFull, 0, len(users))
+	hasAdmin := false
+	for _, u := range users {
+		if strings.TrimSpace(u.Username) == "" || strings.TrimSpace(u.Password) == "" {
+			continue
+		}
+		if u.Role != RoleAdmin && u.Role != RoleViewer {
+			u.Role = RoleViewer
+		}
+		if u.Role == RoleAdmin {
+			hasAdmin = true
+		}
+		valid = append(valid, u)
+	}
+	if len(valid) == 0 || !hasAdmin {
+		return errors.New("refuse to replace users: no valid admin in payload")
 	}
 	now := time.Now().Format("2006-01-02 15:04:05")
 	DLock.Lock()
@@ -90,22 +104,31 @@ func ReplaceUsers(users []UserFull, rev int64) error {
 		DLock.Unlock()
 		return err
 	}
-	tx.Exec("delete from users")
-	for _, u := range users {
-		if u.Username == "" || u.Password == "" {
-			continue
-		}
-		tx.Exec("insert into users(username,password,role,created_at,last_login) values(?,?,?,?,?)",
-			u.Username, u.Password, u.Role, u.CreatedAt, u.LastLogin)
+	if _, err = tx.Exec("delete from users"); err != nil {
+		tx.Rollback()
+		DLock.Unlock()
+		return err
 	}
-	tx.Exec(`INSERT INTO users_meta(id, rev, mtime) VALUES (1, ?, ?)
-		ON CONFLICT(id) DO UPDATE SET rev = ?, mtime = ?`, rev, now, rev, now)
+	for _, u := range valid {
+		if _, err = tx.Exec("insert into users(username,password,role,created_at,last_login) values(?,?,?,?,?)",
+			u.Username, u.Password, u.Role, u.CreatedAt, u.LastLogin); err != nil {
+			tx.Rollback()
+			DLock.Unlock()
+			return err
+		}
+	}
+	if _, err = tx.Exec(`INSERT INTO users_meta(id, rev, mtime) VALUES (1, ?, ?)
+		ON CONFLICT(id) DO UPDATE SET rev = ?, mtime = ?`, rev, now, rev, now); err != nil {
+		tx.Rollback()
+		DLock.Unlock()
+		return err
+	}
 	err = tx.Commit()
 	DLock.Unlock()
 	if err != nil {
 		return err
 	}
-	seelog.Info("[func:ReplaceUsers] user table replaced by cluster sync (", len(users), " users, rev ", rev, ")")
+	seelog.Info("[func:ReplaceUsers] user table replaced by cluster sync (", len(valid), " users, rev ", rev, ")")
 	if OnUsersReplaced != nil {
 		OnUsersReplaced()
 	}

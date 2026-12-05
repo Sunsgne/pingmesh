@@ -114,11 +114,25 @@ func configHealthRoutes() {
 }
 
 func StartHttp() {
+	// 启动时恢复持久化会话(发版/重启不踢在线用户)
+	loadPersistedSessions()
+	// 定期清理过期会话、登录失败计数、探测缓存、防重放 nonce 与 ASN 缓存
+	go func() {
+		ticker := time.NewTicker(10 * time.Minute)
+		defer ticker.Stop()
+		for range ticker.C {
+			pruneAuthCaches()
+			pruneToolCaches()
+			pruneAsnCache()
+			g.PruneExpiredNonces()
+		}
+	}()
 	// 用户表被集群同步替换后, 本节点全部会话失效(凭新密码重新登录)
 	g.OnUsersReplaced = func() {
 		sessionsLock.Lock()
 		sessions = map[string]*Session{}
 		sessionsLock.Unlock()
+		clearAllPersistedSessions()
 		seelog.Info("[func:StartHttp] sessions invalidated after cluster user sync")
 	}
 	configAuthRoutes()

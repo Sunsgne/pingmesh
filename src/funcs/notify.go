@@ -8,8 +8,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"html"
 	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -322,10 +322,13 @@ func htmlMail(m alertMsg, l g.AlertLog) string {
 	if m.Recovered {
 		color, bg = "#047857", "#ecfdf5"
 	}
+	escMultiline := func(s string) string {
+		return strings.ReplaceAll(html.EscapeString(s), "\n", "<br/>")
+	}
 	var rows strings.Builder
 	for _, f := range m.Fields {
-		rows.WriteString(`<tr><td style="padding:7px 12px;color:#64748b;font-size:13px;white-space:nowrap">` + f[0] +
-			`</td><td style="padding:7px 12px;color:#0f172a;font-size:13px;font-weight:600">` + f[1] + `</td></tr>`)
+		rows.WriteString(`<tr><td style="padding:7px 12px;color:#64748b;font-size:13px;white-space:nowrap">` + html.EscapeString(f[0]) +
+			`</td><td style="padding:7px 12px;color:#0f172a;font-size:13px;font-weight:600">` + escMultiline(f[1]) + `</td></tr>`)
 	}
 	mtr := ""
 	if !m.Recovered && l.Tracert != "" {
@@ -334,8 +337,8 @@ func htmlMail(m alertMsg, l g.AlertLog) string {
 	return `<div style="font-family:-apple-system,'PingFang SC','Microsoft YaHei',Arial,sans-serif;max-width:620px;margin:0 auto;padding:16px">
 <div style="border:1px solid #e2e8f0;border-radius:14px;overflow:hidden">
   <div style="background:` + bg + `;padding:18px 22px;border-bottom:1px solid #e2e8f0">
-    <div style="font-size:17px;font-weight:700;color:` + color + `">` + m.Title + `</div>
-    <div style="font-size:14px;color:#334155;margin-top:4px">` + m.Link + `</div>
+    <div style="font-size:17px;font-weight:700;color:` + color + `">` + html.EscapeString(m.Title) + `</div>
+    <div style="font-size:14px;color:#334155;margin-top:4px">` + html.EscapeString(m.Link) + `</div>
   </div>
   <table style="width:100%;border-collapse:collapse;background:#ffffff">` + rows.String() + `</table>
   ` + mtr + `
@@ -360,7 +363,7 @@ func mtrHtmlTable(tracert string) string {
 			loss = float64(hop.Loss) / float64(hop.Send) * 100
 		}
 		b.WriteString(fmt.Sprintf(`<tr style="border-top:1px solid #f1f5f9"><td style="padding:4px 6px">%d</td><td>%s</td><td>%.1f</td><td>%d</td><td>%.1f</td><td>%.1f</td></tr>`,
-			i+1, hop.Host, loss, hop.Send, float64(hop.Avg.Nanoseconds())/1e6, float64(hop.Wrst.Nanoseconds())/1e6))
+			i+1, html.EscapeString(hop.Host), loss, hop.Send, float64(hop.Avg.Nanoseconds())/1e6, float64(hop.Wrst.Nanoseconds())/1e6))
 	}
 	b.WriteString(`</table></div>`)
 	return b.String()
@@ -386,7 +389,7 @@ func postJson(u string, payload interface{}) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	client := http.Client{Timeout: 10 * time.Second}
+	client := g.NewHTTPClient(10 * time.Second)
 	resp, err := client.Post(u, "application/json", bytes.NewReader(data))
 	if err != nil {
 		// url.Error 会带上完整 URL(含 Telegram bot token / 钉钉 access_token 等), 写日志前去掉

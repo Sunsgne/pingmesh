@@ -168,20 +168,18 @@ func localizeFocus(cells []meshCell, focus map[string]bool) digestView {
 		}
 	}
 	sort.Strings(order)
-	var isolated, all []*pair
+	var isolated, nonIsolated []*pair
 	for _, k := range order {
 		p := seen[k]
-		all = append(all, p)
 		if restBad(cells, p.a, p.b) == 0 && restBad(cells, p.b, p.a) == 0 {
 			isolated = append(isolated, p)
+		} else {
+			nonIsolated = append(nonIsolated, p)
 		}
 	}
-	use := all
-	isolatedOnly := false
-	if len(isolated) > 0 {
-		use = isolated
-		isolatedOnly = true
-	}
+	// 孤立点对排在前面，但绝不丢弃同轮出现的非孤立点对，避免漏报且保持与事件链路数一致
+	use := append(append([]*pair{}, isolated...), nonIsolated...)
+	isolatedOnly := len(isolated) > 0 && len(nonIsolated) == 0
 	var heads, judges, lines []string
 	for _, p := range use {
 		if p.abBad && p.baBad {
@@ -198,7 +196,11 @@ func localizeFocus(cells []meshCell, focus map[string]bool) digestView {
 	}
 	judgment := strings.Join(judges, "。")
 	if !isolatedOnly {
-		judgment = "这些点对同时超阈值，两端到其他节点也有异常，不能收成一个节点。"
+		if len(isolated) > 0 {
+			judgment = "包含孤立故障点对及并发异常链路，详情见实测明细。"
+		} else {
+			judgment = "这些点对同时超阈值，两端到其他节点也有异常，不能收成一个节点。"
+		}
 	}
 	if judgment != "" && !strings.HasSuffix(judgment, "。") {
 		judgment += "。"

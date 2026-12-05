@@ -10,7 +10,6 @@ import (
 	"io/fs"
 	"log"
 	"net"
-	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -46,9 +45,52 @@ var (
 
 	// ToolLimit 并发访问保护
 	ToolLimitLock sync.Mutex
-	// 配置热更新保护(整体替换 Cfg/SelfCfg 时持有)
-	CfgLock sync.Mutex
+	// 配置热更新保护(读写分离: 写操作整体替换 Cfg/SelfCfg 持 Lock, 读路径持 RLock)
+	CfgLock sync.RWMutex
 )
+
+// GetPassword 线程安全读取集群接入令牌
+func GetPassword() string {
+	CfgLock.RLock()
+	p := Cfg.Password
+	CfgLock.RUnlock()
+	return p
+}
+
+// GetBaseInt 线程安全读取 Base 配置整数项
+func GetBaseInt(key string) int {
+	CfgLock.RLock()
+	v := Cfg.Base[key]
+	CfgLock.RUnlock()
+	return v
+}
+
+// SnapshotSelfCfg 线程安全读取本节点成员配置快照
+func SnapshotSelfCfg() NetworkMember {
+	CfgLock.RLock()
+	s := SelfCfg
+	CfgLock.RUnlock()
+	return s
+}
+
+// MarshalConfig 线程安全序列化当前全局配置
+func MarshalConfig() ([]byte, error) {
+	CfgLock.RLock()
+	b, err := json.Marshal(Cfg)
+	CfgLock.RUnlock()
+	return b, err
+}
+
+// SnapshotNetwork 线程安全拷贝节点表(避免并发迭代 map 触发 runtime fatal)
+func SnapshotNetwork() map[string]NetworkMember {
+	CfgLock.RLock()
+	out := make(map[string]NetworkMember, len(Cfg.Network))
+	for k, v := range Cfg.Network {
+		out[k] = v
+	}
+	CfgLock.RUnlock()
+	return out
+}
 
 func IsExist(fp string) bool {
 	_, err := os.Stat(fp)
@@ -215,6 +257,25 @@ func InitDbSchema() {
 			createdby  VARCHAR (64),
 			created_at VARCHAR (32)
 		)`,
+		`CREATE TABLE IF NOT EXISTS global_mute (
+			target     VARCHAR (128) PRIMARY KEY,
+			reason     TEXT,
+			muteduntil VARCHAR (32),
+			createdby  VARCHAR (64),
+			created_at VARCHAR (32)
+		)`,
+		`CREATE TABLE IF NOT EXISTS alert_event (
+			id      VARCHAR (32) PRIMARY KEY,
+			opened  VARCHAR (19),
+			closed  VARCHAR (19) DEFAULT '',
+			state   TEXT
+		)`,
+		`CREATE TABLE IF NOT EXISTS sessions (
+			token    VARCHAR (128) PRIMARY KEY,
+			username VARCHAR (64) NOT NULL,
+			role     VARCHAR (16) NOT NULL,
+			expire   VARCHAR (32) NOT NULL
+		)`,
 	}
 	DLock.Lock()
 	defer DLock.Unlock()
@@ -223,6 +284,8 @@ func InitDbSchema() {
 			log.Fatalln("[Fault]db schema init fail.", err)
 		}
 	}
+	Db.Exec(`CREATE INDEX IF NOT EXISTS idx_alert_event_open ON alert_event (opened, closed)`)
+	Db.Exec(`CREATE INDEX IF NOT EXISTS idx_sessions_expire ON sessions (expire)`)
 	if err := initProbeStorage(); err != nil {
 		log.Fatalln("[Fault]db schema init fail.", err)
 	}
@@ -431,23 +494,21 @@ func ParseConfig(ver string) {
 
 func SaveCloudConfig(url string) (Config, error) {
 	config := Config{}
-	timeout := time.Duration(5 * time.Second)
-	client := http.Client{
-		Timeout: timeout,
-	}
+	client := NewHTTPClient(5 * time.Second)
+	pwd := GetPassword()
 	// 节点间同步: 携带 HMAC 签名并请求加密载荷
 	sep := "?"
 	if strings.Contains(url, "?") {
 		sep = "&"
 	}
-	resp, err := client.Get(SignURL(url+sep+"enc=1", Cfg.Password))
+	resp, err := client.Get(SignURL(url+sep+"enc=1", pwd))
 	if err != nil {
 		return config, err
 	}
 	defer resp.Body.Close()
 	body, err := io.ReadAll(resp.Body)
 	if IsEncryptedPayload(body) {
-		body, err = DecryptPayload(body, Cfg.Password)
+		body, err = DecryptPayload(body, pwd)
 		if err != nil {
 			return config, errors.New("配置解密失败(各节点接入令牌需一致): " + err.Error())
 		}
@@ -500,8 +561,14 @@ var saveConfigMu sync.Mutex
 func SaveConfig() error {
 	saveConfigMu.Lock()
 	defer saveConfigMu.Unlock()
+	CfgLock.Lock()
 	saveAuth()
-	rrs, _ := json.Marshal(Cfg)
+	rrs, err := json.Marshal(Cfg)
+	CfgLock.Unlock()
+	if err != nil {
+		seelog.Error("[func:SaveConfig] Json Marshal ", err)
+		return err
+	}
 	var out bytes.Buffer
 	errjson := json.Indent(&out, rrs, "", "\t")
 	if errjson != nil {

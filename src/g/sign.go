@@ -85,7 +85,7 @@ func VerifySign(path, ts, nonce, sign string) bool {
 	if tsv < now-signWindow || tsv > now+signWindow {
 		return false
 	}
-	expect := signOf(Cfg.Password, path, ts, nonce)
+	expect := signOf(GetPassword(), path, ts, nonce)
 	if !hmac.Equal([]byte(expect), []byte(strings.ToLower(sign))) {
 		return false
 	}
@@ -95,8 +95,8 @@ func VerifySign(path, ts, nonce, sign string) bool {
 	if exp, ok := nonceSeen[nonce]; ok && exp > now {
 		return false
 	}
-	// 顺手清理过期 nonce
-	if len(nonceSeen) > 10000 {
+	// 定期清理过期 nonce(低阈值清理, 避免内存持续缓增)
+	if len(nonceSeen) > 2000 {
 		for k, exp := range nonceSeen {
 			if exp <= now {
 				delete(nonceSeen, k)
@@ -107,9 +107,21 @@ func VerifySign(path, ts, nonce, sign string) bool {
 	return true
 }
 
+// PruneExpiredNonces 后台定时清理已过期的防重放 nonce
+func PruneExpiredNonces() {
+	now := time.Now().Unix()
+	nonceMu.Lock()
+	for k, exp := range nonceSeen {
+		if exp <= now {
+			delete(nonceSeen, k)
+		}
+	}
+	nonceMu.Unlock()
+}
+
 // SignRequired 是否强制节点间验签
 func SignRequired() bool {
-	return Cfg.Base != nil && Cfg.Base["Apisign"] == 1
+	return GetBaseInt("Apisign") == 1
 }
 
 /* ---------- 配置同步加密 ---------- */
