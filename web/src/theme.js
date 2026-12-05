@@ -46,7 +46,12 @@ export const theme = createTheme({
   components: {
     MuiCssBaseline: {
       styleOverrides: {
-        body: { WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale', fontSize: 14, textRendering: 'optimizeLegibility' },
+        html: { WebkitTextSizeAdjust: '100%', textSizeAdjust: '100%' },
+        body: { WebkitFontSmoothing: 'antialiased', MozOsxFontSmoothing: 'grayscale', fontSize: 14, textRendering: 'optimizeLegibility', WebkitTapHighlightColor: 'transparent' },
+        // 手机端: 表单输入放大到 16px, 规避 iOS Safari 聚焦输入框时整页自动缩放的跳动
+        '@media (max-width:600px)': {
+          '.MuiOutlinedInput-input, .MuiInputBase-input, input, textarea, select': { fontSize: '16px' },
+        },
         '*': { scrollbarWidth: 'thin', scrollbarColor: '#cbd5e1 transparent' },
         '*::-webkit-scrollbar': { width: 8, height: 8 },
         '*::-webkit-scrollbar-thumb': { background: '#cbd5e1', borderRadius: 999, border: '2px solid transparent', backgroundClip: 'padding-box' },

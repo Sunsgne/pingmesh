@@ -191,17 +191,21 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
       <Drawer variant={compact ? 'temporary' : 'permanent'} open={compact ? navOpen : true} onClose={() => setNavOpen(false)}
         sx={{
           width: compact ? 0 : navW, flexShrink: 0, transition: 'width .2s ease',
-          '& .MuiDrawer-paper': { width: compact ? DRAWER : navW, border: 'none', borderRadius: 0, bgcolor: palette.sidebarBg, overflowX: 'hidden', transition: 'width .2s ease' },
+          '& .MuiDrawer-paper': { width: compact ? DRAWER : navW, border: 'none', borderRadius: 0, bgcolor: palette.sidebarBg, overflowX: 'hidden', transition: 'width .2s ease', paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)' },
         }}>
         <Sidebar page={page} isAdmin={isAdmin} cfg={config} onNavigate={() => setNavOpen(false)} onRoute={onRoute} collapsed={rail} onToggle={compact ? null : toggleRail} />
       </Drawer>
       <Box sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
         <AppBar position="sticky" elevation={0} color="inherit" sx={{
           bgcolor: 'rgba(255,255,255,.82)', backdropFilter: 'saturate(180%) blur(12px)', WebkitBackdropFilter: 'saturate(180%) blur(12px)',
-          borderRadius: 0, boxShadow: `0 1px 0 0 ${palette.border}`,
+          borderRadius: 0, boxShadow: `0 1px 0 0 ${palette.border}`, pt: 'env(safe-area-inset-top)',
           '&::after': { content: '""', position: 'absolute', left: 0, right: 0, bottom: -1, height: 2, opacity: 0.9, background: `linear-gradient(90deg, ${palette.primary}, #8b5cf6, #ec4899)` },
         }}>
-          <Toolbar disableGutters sx={{ minHeight: `${compact ? 56 : 60}px !important`, gap: compact ? 1 : 1.75, px: compact ? 1.5 : 3 }}>
+          <Toolbar disableGutters sx={{
+            minHeight: `${compact ? 56 : 60}px !important`, gap: compact ? 1 : 1.75,
+            pl: compact ? 'calc(12px + env(safe-area-inset-left))' : 'calc(24px + env(safe-area-inset-left))',
+            pr: compact ? 'calc(12px + env(safe-area-inset-right))' : 'calc(24px + env(safe-area-inset-right))',
+          }}>
             {compact && (
               <IconButton size="small" onClick={() => setNavOpen(true)} aria-label="菜单"
                 sx={{ border: `1px solid ${palette.border}`, borderRadius: '8px', bgcolor: '#fff', p: '5px 7px', '& svg': { fontSize: 18 } }}>
@@ -261,10 +265,21 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
             </Menu>
           </Toolbar>
         </AppBar>
-        <Box component="main" sx={{ p: 'clamp(14px, 1.8vw, 28px)', flex: 1, minWidth: 0 }}>
+        <Box component="main" sx={{
+          pt: 'clamp(14px, 1.8vw, 28px)',
+          pr: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-right))',
+          pb: 'calc(clamp(14px, 1.8vw, 28px) + env(safe-area-inset-bottom))',
+          pl: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-left))',
+          flex: 1, minWidth: 0,
+        }}>
           <Box sx={{ animation: `${fadeIn} .22s ease-out`, '@media (prefers-reduced-motion: reduce)': { animation: 'none' } }}>{children}</Box>
         </Box>
-        <Box sx={{ px: 'clamp(14px, 1.8vw, 28px)', pb: 2.25, color: palette.text3, fontSize: 12, display: 'flex', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap', width: '100%' }}>
+        <Box sx={{
+          pt: 0, pb: 'calc(18px + env(safe-area-inset-bottom))',
+          pr: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-right))',
+          pl: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-left))',
+          color: palette.text3, fontSize: 12, display: 'flex', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap', width: '100%',
+        }}>
           <span>&copy; 2026 ZENLENET PingMesh · Apache-2.0</span>
           <span>当前节点: {config.Name} ({config.Addr})</span>
         </Box>

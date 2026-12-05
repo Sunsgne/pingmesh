@@ -8,12 +8,36 @@ const input = Object.fromEntries(
   readdirSync(pagesDir).filter((f) => f.endsWith('.html')).map((f) => [f.replace(/\.html$/, ''), resolve(pagesDir, f)]),
 );
 
+// 手机端 head 注入(所有页面统一): 视口支持刘海安全区、浏览器主题色、可添加到主屏的 Web App 元信息。
+// 放在一处而非逐页改 10 个 html, 保证一致。
+const mobileHead = {
+  name: 'pm-mobile-head',
+  transformIndexHtml(html) {
+    return html
+      .replace(
+        /<meta name="viewport"[^>]*>/,
+        '<meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">',
+      )
+      .replace(
+        '</head>',
+        [
+          '<meta name="theme-color" content="#0f172a">',
+          '<meta name="mobile-web-app-capable" content="yes">',
+          '<meta name="apple-mobile-web-app-capable" content="yes">',
+          '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">',
+          '<meta name="format-detection" content="telephone=no">',
+          '</head>',
+        ].join('\n'),
+      );
+  },
+};
+
 // 多页构建: 每个旧 URL(/index.html、/pingmesh.html ...) 对应一个入口, 产物直接写入 Go 内嵌的 html/
 export default defineConfig({
   root: pagesDir,
   base: '/',
   publicDir: false,
-  plugins: [react()],
+  plugins: [react(), mobileHead],
   build: {
     outDir: resolve(__dirname, '../html'),
     emptyOutDir: false,
