@@ -6,7 +6,7 @@ import { mono, palette } from '../../theme';
 import { PROBE_CYCLE_SEC, buildTargetRows, buildWatcherRows, groupNames, maxOcc, minToSec, probeSummary, ruleError, ruleSentence, saveNode, secToMin, trim } from './logic';
 import { Btn, Chk, Field, Input, Modal, Spacer, flexRow, gridCols, hintSx, plainSx, tableSx } from './ui';
 
-const TA_DEFAULT = { delay: '200', loss: '30', jitter: '', sec: '900', num: '3', src: '', pint: '', pcnt: '' };
+const TA_DEFAULT = { delay: '200', rise: '80', loss: '30', jitter: '', sec: '900', num: '3', src: '', pint: '', pcnt: '' };
 const sectionLabel = { fontSize: 13, fontWeight: 600, color: palette.text2, m: 0 };
 const cellIn = { '& .MuiOutlinedInput-input': { padding: '4px 8px' } };
 const taGroupSx = { display: 'inline-flex', alignItems: 'center', gap: '4px' };
@@ -97,7 +97,7 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
     const pcnt = ta.pcnt.trim();
     mapRows((r) => {
       if (!r.on) return null;
-      const p = { delay: ta.delay, loss: ta.loss, sec: ta.sec, num: ta.num };
+      const p = { delay: ta.delay, rise: ta.rise, loss: ta.loss, sec: ta.sec, num: ta.num };
       if (j !== '') p.jitter = j;
       if (sip !== '') p.src = sip;
       if (pint !== '') p.pint = pint;
@@ -192,6 +192,11 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
               <Box component="span" sx={taUnitSx}>ms</Box>
             </Box>
             <Box sx={taGroupSx}>
+              <Box component="span" sx={taLabSx} title="相对该专线近24h基线的涨幅: 延迟 ≥ 基线×(1+涨幅/100) 即判异常。本地/低延迟专线按自身常态判定, 不受绝对阈值一刀切; 留空/0=只用绝对延迟阈值">较基线升&gt;</Box>
+              <Input dense type="number" width={56} value={ta.rise} onChange={(v) => setTa({ ...ta, rise: v })} placeholder="关" />
+              <Box component="span" sx={taUnitSx}>%</Box>
+            </Box>
+            <Box sx={taGroupSx}>
               <Box component="span" sx={taLabSx}>丢包&gt;</Box>
               <Input dense type="number" width={62} value={ta.loss} onChange={(v) => setTa({ ...ta, loss: v })} />
               <Box component="span" sx={taUnitSx}>%</Box>
@@ -220,7 +225,7 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
               <Box sx={taGroupSx}><Box component="span" sx={taLabSx}>包数</Box><Input dense type="number" width={56} value={ta.pcnt} onChange={(v) => setTa({ ...ta, pcnt: v })} placeholder="默" /></Box>
             </Box>
           )}
-          <Box sx={{ fontSize: 12, color: palette.text3, mt: '7px' }}>{ruleSentence({ delay: ta.delay, loss: ta.loss, jitter: taMore ? ta.jitter : '', sec: ta.sec, num: ta.num })}</Box>
+          <Box sx={{ fontSize: 12, color: palette.text3, mt: '7px' }}>{ruleSentence({ delay: ta.delay, rise: ta.rise, loss: ta.loss, jitter: taMore ? ta.jitter : '', sec: ta.sec, num: ta.num })}</Box>
         </Box>
         <Box sx={{ maxHeight: 360, overflowY: 'auto', border: `1px solid ${palette.border}`, borderRadius: '10px' }}>
           <Table sx={tableSx}>
@@ -254,7 +259,7 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
                     const shown = vis(r);
                     const rerr = r.on ? ruleError(r.name, r.sec, r.num) : null;
                     const cap = maxOcc(r.sec);
-                    const adv = r.jitter || r.src || sum;
+                    const adv = r.rise || r.jitter || r.src || sum;
                     return [
                       <TableRow key={r.addr} sx={{ display: shown ? undefined : 'none', opacity: r.on ? 1 : 0.6 }}>
                         <TableCell sx={{ textAlign: 'center' }}><Chk checked={r.on} onChange={(on) => updRow(r.addr, { on })} /></TableCell>
@@ -293,6 +298,8 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
                         <TableCell colSpan={6} sx={{ p: '10px 12px !important' }}>
                           <Box sx={{ fontSize: 12, color: palette.text2, mb: '8px' }}>{ruleSentence(r)}</Box>
                           <Box sx={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: '6px 16px', '& .MuiFormControl-root': { verticalAlign: 'middle' } }}>
+                            <Box component="span" sx={{ color: palette.text3, fontSize: 12 }} title="相对该专线近24h基线的涨幅: 延迟 ≥ 基线×(1+涨幅/100) 即判异常; 留空/0=仅用绝对延迟阈值">较基线升&gt;
+                              <Input dense type="number" width={64} value={r.rise} placeholder="关" onChange={(v) => updRow(r.addr, { rise: v })} sx={{ mx: '4px', '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} />%</Box>
                             <Box component="span" sx={{ color: palette.text3, fontSize: 12 }}>抖动&gt;
                               <Input dense type="number" width={70} value={r.jitter} placeholder="不检查" onChange={(v) => updRow(r.addr, { jitter: v })} sx={{ mx: '4px', '& .MuiOutlinedInput-input': { padding: '3px 8px' } }} />ms</Box>
                             <Box component="span" sx={{ color: palette.text3, fontSize: 12 }}>源IP(双网口)
@@ -316,7 +323,8 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
         </Box>
         <Box sx={plainSx}>
           勾选「我监测它」即让本节点监测该目标；点击分组行的复选框可整组勾选。「互PING」= 对方(也是探测节点)同时反向监测本节点，用默认阈值。<br />
-          「告警规则」读作：<b>最近「回看」分钟内，延迟/丢包/抖动超标的采样点累计达到「超标」次，就告警</b>。采样每 {PROBE_CYCLE_SEC} 秒 1 个，所以窗口内最多 回看分钟×{Math.round(60 / PROBE_CYCLE_SEC)} 个采样点，「超标次数」不能超过这个上限（超了会提示 ⚠）。想调探测快慢，请展开「高级」改探测间隔。
+          「告警规则」读作：<b>最近「回看」分钟内，延迟/丢包/抖动超标的采样点累计达到「超标」次，就告警</b>。采样每 {PROBE_CYCLE_SEC} 秒 1 个，所以窗口内最多 回看分钟×{Math.round(60 / PROBE_CYCLE_SEC)} 个采样点，「超标次数」不能超过这个上限（超了会提示 ⚠）。想调探测快慢，请展开「高级」改探测间隔。<br />
+          <b>较基线升&gt;</b> 是专线动态阈值：延迟一旦超过该专线近 24 小时基线的设定涨幅即判异常，与绝对延迟阈值取「谁先触发算谁」。这样 15ms 的本地专线涨到 30ms 会立刻报警，而 180ms 的跨洋专线也不会因天生高延迟而误报；留空或 0 表示只用绝对延迟阈值。
         </Box>
       </Box>
 

@@ -188,6 +188,7 @@ export function topoEntry(addr, name, row) {
   return {
     Addr: addr, Name: name,
     Thdavgdelay: String(row ? (row.delay || 200) : 200),
+    Thdriseprct: trim(row ? (row.rise != null ? row.rise : '') : '80'),
     Thdloss: String(row ? (row.loss || 30) : 30),
     Thdjitter: trim(row ? (row.jitter || '') : ''),
     Thdchecksec: String(row ? (row.sec || 900) : 900),
@@ -232,6 +233,7 @@ export function buildTargetRows(cfg, n) {
         on: (n.Ping || []).indexOf(addr) >= 0 || !!topoMap[addr],
         mutual: other.Pingmesh ? (n.Addr !== '' && (other.Ping || []).indexOf(n.Addr) >= 0) : null,
         delay: numVal(String(t.Thdavgdelay || 200)),
+        rise: numVal(String(t.Thdriseprct != null ? t.Thdriseprct : '')),
         loss: numVal(String(t.Thdloss || 30)),
         jitter: numVal(String(t.Thdjitter || '')),
         sec: numVal(String(t.Thdchecksec || 900)),
@@ -285,10 +287,11 @@ export const maxOcc = (sec) => {
   return s > 0 ? Math.floor(s / PROBE_CYCLE_SEC) : 0;
 };
 // 告警规则一句话解释(界面统一文案, 与后端判定逻辑一致)
-export function ruleSentence({ delay, loss, jitter, sec, num } = {}) {
+export function ruleSentence({ delay, loss, jitter, sec, num, rise } = {}) {
   const min = secToMin(sec) || '?';
   const conds = [];
   if (delay && Number(delay) > 0) conds.push('延迟>' + delay + 'ms');
+  if (rise && Number(rise) > 0) conds.push('延迟较基线升高>' + rise + '%');
   if (loss !== '' && loss != null && Number(loss) >= 0 && Number(loss) <= 100) conds.push('丢包>' + loss + '%');
   if (jitter && Number(jitter) > 0) conds.push('抖动>' + jitter + 'ms');
   const cond = conds.length ? conds.join(' 或 ') : '任一指标超标';
