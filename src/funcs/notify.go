@@ -123,14 +123,32 @@ func NotifyBuilt(m alertMsg) {
 	dispatchAlert(m, g.AlertLog{}, m.Kind)
 }
 
+// recoverNotify 捕获通知发送协程里的 panic, 避免第三方通道/邮件异常使整个进程退出。
+func recoverNotify(what string) {
+	if r := recover(); r != nil {
+		seelog.Error("[func:dispatchAlert] ", what, " panic recovered: ", r)
+	}
+}
+
 func dispatchAlert(m alertMsg, l g.AlertLog, kind string) {
+	// 并发派发前先在 CfgLock 下快照所需配置, 避免与配置热加载(替换 Cfg)并发读 map/slice 竞争
+	g.CfgLock.RLock()
+	alert := make(map[string]string, len(g.Cfg.Alert))
+	for k, v := range g.Cfg.Alert {
+		alert[k] = v
+	}
+	channels := make([]g.AlertChannel, len(g.Cfg.Channels))
+	copy(channels, g.Cfg.Channels)
+	g.CfgLock.RUnlock()
+
 	// 邮件
-	if g.Cfg.Alert["SendEmailAccount"] != "" && g.Cfg.Alert["SendEmailPassword"] != "" &&
-		g.Cfg.Alert["EmailHost"] != "" && g.Cfg.Alert["RevcEmailList"] != "" {
+	if alert["SendEmailAccount"] != "" && alert["SendEmailPassword"] != "" &&
+		alert["EmailHost"] != "" && alert["RevcEmailList"] != "" {
 		go func() {
+			defer recoverNotify("mail")
 			title := m.Title + " " + m.Link + " - ZENLENET PingMesh"
-			if err := SendMail(g.Cfg.Alert["SendEmailUser"], g.Cfg.Alert["SendEmailAccount"], g.Cfg.Alert["SendEmailPassword"],
-				g.Cfg.Alert["EmailHost"], g.Cfg.Alert["RevcEmailList"], title, htmlMail(m, l)); err != nil {
+			if err := SendMail(alert["SendEmailUser"], alert["SendEmailAccount"], alert["SendEmailPassword"],
+				alert["EmailHost"], alert["RevcEmailList"], title, htmlMail(m, l)); err != nil {
 				seelog.Error("[func:NotifyAll] send mail error ", err)
 			}
 		}()
@@ -157,12 +175,13 @@ func dispatchAlert(m alertMsg, l g.AlertLog, kind string) {
 			payload["where"] = f[1]
 		}
 	}
-	for _, ch := range g.Cfg.Channels {
+	for _, ch := range channels {
 		if !ch.Enabled {
 			continue
 		}
 		c := ch
 		go func() {
+			defer recoverNotify("channel:" + c.Type)
 			if body, err := sendRich(c, m, payload); err != nil {
 				seelog.Error("[func:NotifyAll] channel ", c.Type, "(", c.Name, ") error: ", err, " resp: ", body)
 			} else {

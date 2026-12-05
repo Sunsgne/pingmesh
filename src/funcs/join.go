@@ -116,7 +116,7 @@ func joinOnce(master, token, name, addr, group string) error {
 		return err
 	}
 	defer resp.Body.Close()
-	body, _ := io.ReadAll(resp.Body)
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20)) // join 响应很小, 限 1MB 防异常对端撑爆内存
 	var out struct {
 		Status string `json:"status"`
 		Info   string `json:"info"`

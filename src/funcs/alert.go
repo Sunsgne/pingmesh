@@ -41,6 +41,27 @@ func incidentOf(addr string) *incidentState {
 	return st
 }
 
+// incidentGetOrNewLocked 必须在持有 incidentMu 时调用, 返回(必要时新建)链路的事件状态。
+func incidentGetOrNewLocked(key string) *incidentState {
+	st, ok := incidents[key]
+	if !ok {
+		st = &incidentState{}
+		incidents[key] = st
+	}
+	return st
+}
+
+// incidentSetBadSinceIfZero 在 incidentMu 下把首次故障时刻补齐(重启恢复未结单事件时用),
+// 避免与 MasterAlertSweep 对同一 incidentState 字段并发读写产生数据竞争。
+func incidentSetBadSinceIfZero(key string, t time.Time) {
+	incidentMu.Lock()
+	defer incidentMu.Unlock()
+	st := incidentGetOrNewLocked(key)
+	if st.BadSince.IsZero() {
+		st.BadSince = t
+	}
+}
+
 // AckIncident 告警被确认时调用: 暂停该故障的重复提醒24小时
 // (有人在处理, 别吵; 24小时后仍未恢复则继续提醒, 恢复后自动重置)
 func AckIncident(target string) {
@@ -362,6 +383,7 @@ func AlertTypeLabel(alertType string) string {
 
 // FillAlertClassification 用本机 pinglog 近窗均值填充告警类型/原因/Tag
 func FillAlertClassification(l *g.AlertLog, rule map[string]string) {
+	rule = resolveRule(rule, l.Targetip) // 分类文案与实时判定口径一致(相对基线阈值生效时也对齐)
 	mins := 15
 	if sec, err := strconv.Atoi(rule["Thdchecksec"]); err == nil && sec > 0 {
 		mins = (sec + 59) / 60
@@ -449,6 +471,9 @@ func checkAlertStatusSince(v map[string]string, timeStartStr, timeEndStr string)
 func CheckAlertStatus(v map[string]string) bool {
 	v = resolveRule(v, v["Addr"])
 	Thdchecksec, _ := strconv.Atoi(v["Thdchecksec"])
+	if Thdchecksec <= 0 {
+		Thdchecksec = 60 // 窗口缺失/非法时退回 60s, 避免 0 窗口永远判为健康
+	}
 	timeStartStr := time.Unix((time.Now().Unix() - int64(Thdchecksec)), 0).Format("2006-01-02 15:04:05")
 	return checkAlertStatusSince(v, timeStartStr, "")
 }
@@ -484,6 +509,9 @@ func AlertRangeEvents(v map[string]string, startStr, endStr string, keep int) Al
 	v = resolveRule(v, v["Addr"])
 	out := AlertRange{Events: []BadSample{}}
 	sec, _ := strconv.Atoi(v["Thdchecksec"])
+	if sec <= 0 {
+		sec = 60 // 窗口缺失/非法时退回 60s, 保持与实时判定一致, 避免 0 窗口把每个异常点都算触发
+	}
 	occ, _ := strconv.Atoi(v["Thdoccnum"])
 	if occ < 1 {
 		occ = 1

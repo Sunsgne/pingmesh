@@ -67,7 +67,7 @@ func main() {
 			log.Fatalln("[Fault]join master fail:", err)
 		}
 	}
-	go funcs.ClearArchive()
+	safeGo("clearArchive", funcs.ClearArchive)
 	funcs.StartDbMaintenance()
 	sched := &scheduler{}
 	sched.start()
@@ -82,23 +82,36 @@ type scheduler struct {
 	c  *cron.Cron
 }
 
+// safeGo 在独立协程里执行后台任务并捕获 panic, 避免单次任务 panic 使整个探测/告警进程退出。
+func safeGo(name string, f func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[panic] background task %s recovered: %v", name, r)
+			}
+		}()
+		f()
+	}()
+}
+
 func (s *scheduler) start() {
 	c := cron.New()
 	c.AddFunc("*/10 * * * * *", func() {
-		go funcs.Ping()
-		go func() {
+		safeGo("ping", funcs.Ping)
+		safeGo("masterAlertSweep", func() {
 			time.Sleep(3 * time.Second)
 			funcs.MasterAlertSweep()
-		}()
+		})
 	}, "ping")
 	c.AddFunc("*/60 * * * * *", func() {
-		go funcs.Mapping()
-		if g.Cfg.Mode["Type"] == "cloud" || g.ClusterActive() {
-			go funcs.ClusterSync()
+		safeGo("mapping", funcs.Mapping)
+		// ClusterActive() 已含 cloud 判定且在 CfgLock 下读取, 替代原先无锁直接读 Cfg.Mode 的竞争
+		if g.ClusterActive() {
+			safeGo("clusterSync", funcs.ClusterSync)
 		}
 	}, "mapping")
 	c.AddFunc("0 0 * * * *", func() {
-		go funcs.ClearArchive()
+		safeGo("clearArchive", funcs.ClearArchive)
 	}, "mtc")
 	c.Start()
 	s.mu.Lock()

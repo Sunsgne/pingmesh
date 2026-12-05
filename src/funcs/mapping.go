@@ -126,7 +126,10 @@ func MappingTask(tel string, prov string, ips []string, wg *sync.WaitGroup) {
 	}
 	gMapVal := g.MapVal{}
 	gMapVal.Name = tel
-	value, _ := strconv.ParseFloat(fmt.Sprintf("%.2f", fStatDetail.AvgDelay/float64(effCnt)), 64)
+	value := 0.0
+	if effCnt > 0 { // 防止 0 样本时出现 0/0 = NaN 写进 JSON
+		value, _ = strconv.ParseFloat(fmt.Sprintf("%.2f", fStatDetail.AvgDelay/float64(effCnt)), 64)
+	}
 	gMapVal.Value = value
 	MapLock.Lock()
 	MapStatus[prov] = append(MapStatus[prov], gMapVal)

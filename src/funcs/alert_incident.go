@@ -103,9 +103,7 @@ func reloadOpenEventsLocked() {
 			eventOfLink[k] = ev.ID
 			if !strings.HasPrefix(k, probeKeyPrefix) {
 				masterSetStatus(k, false)
-				if st := incidentOf(k); st.BadSince.IsZero() {
-					st.BadSince = ev.Opened
-				}
+				incidentSetBadSinceIfZero(k, ev.Opened)
 			}
 		}
 		seelog.Info("[func:loadOpenEvents] resumed event ", ev.ID, " ", ev.Headline)

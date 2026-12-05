@@ -25,21 +25,25 @@ func trimFloat(v float64) string {
 // 专线告警的动态基线：每条链路近 24 小时的正常延迟均值（排除丢包满格的样本）。
 // 与矩阵热力图同源，供“相对基线涨幅”告警使用，让长途/本地链路各按自身常态判定，
 // 而不是用同一个绝对阈值一刀切。基线变化很慢，缓存 5 分钟，避免每轮判定重算全量聚合。
+const baselineTTL = 5 * time.Minute
+
 var (
-	alertBaselineMu    sync.Mutex
+	alertBaselineMu    sync.RWMutex // 保护 cache / at
 	alertBaselineCache map[string]float64
 	alertBaselineAt    time.Time
+	alertBaselineRefMu sync.Mutex // 串行化刷新(singleflight), 避免并发重算全量聚合
 )
 
-func refreshBaselineLocked() {
+// queryBaselines 执行一次全量 24h 基线聚合; 第二返回值表示查询是否成功。
+// 不持有任何缓存锁, 以免长时 SQL 阻塞所有走 resolveRule 的告警判定路径。
+func queryBaselines() (map[string]float64, bool) {
 	out := map[string]float64{}
-	defer func() { alertBaselineCache, alertBaselineAt = out, time.Now() }()
 	if g.Db == nil {
-		return
+		return out, false
 	}
 	targets := g.SnapshotSelfCfg().Ping
 	if len(targets) == 0 {
-		return
+		return out, true // 确实没有监测目标, 属正常空结果
 	}
 	baseStart := time.Now().Add(-24 * time.Hour).Format("2006-01-02 15:04")
 	baseEnd := time.Now().Format("2006-01-02 15:04")
@@ -56,7 +60,7 @@ func refreshBaselineLocked() {
 	rows, err := g.Db.Query(q, args...)
 	if err != nil {
 		seelog.Error("[func:refreshBaseline] ", err)
-		return
+		return out, false
 	}
 	defer rows.Close()
 	for rows.Next() {
@@ -66,16 +70,52 @@ func refreshBaselineLocked() {
 			out[target] = base
 		}
 	}
+	if err := rows.Err(); err != nil {
+		seelog.Error("[func:refreshBaseline] rows: ", err)
+		return out, false
+	}
+	return out, true
+}
+
+// refreshBaseline 刷新基线缓存并返回最新快照。查询失败时保留上一次的好数据, 仅做退避,
+// 绝不因一次瞬时 SQL 错误把全部基线清空(否则相对阈值会误退回纯绝对阈值)。
+func refreshBaseline() map[string]float64 {
+	alertBaselineRefMu.Lock()
+	defer alertBaselineRefMu.Unlock()
+	// 二次确认: 等锁期间可能已有其他协程刷新完成
+	alertBaselineMu.RLock()
+	if alertBaselineCache != nil && time.Since(alertBaselineAt) < baselineTTL {
+		c := alertBaselineCache
+		alertBaselineMu.RUnlock()
+		return c
+	}
+	alertBaselineMu.RUnlock()
+
+	out, ok := queryBaselines()
+	alertBaselineMu.Lock()
+	defer alertBaselineMu.Unlock()
+	if !ok {
+		// 查询失败: 退避 ~30s 后重试, 同时继续提供上一次已知的好缓存
+		alertBaselineAt = time.Now().Add(-baselineTTL + 30*time.Second)
+		if alertBaselineCache == nil {
+			alertBaselineCache = out
+		}
+		return alertBaselineCache
+	}
+	alertBaselineCache, alertBaselineAt = out, time.Now()
+	return out
 }
 
 // TargetBaseline 返回某目标近 24h 延迟基线(ms); 无足够历史返回 0。
 func TargetBaseline(target string) float64 {
-	alertBaselineMu.Lock()
-	defer alertBaselineMu.Unlock()
-	if alertBaselineCache == nil || time.Since(alertBaselineAt) >= 5*time.Minute {
-		refreshBaselineLocked()
+	alertBaselineMu.RLock()
+	cache := alertBaselineCache
+	fresh := cache != nil && time.Since(alertBaselineAt) < baselineTTL
+	alertBaselineMu.RUnlock()
+	if !fresh {
+		cache = refreshBaseline()
 	}
-	return alertBaselineCache[target]
+	return cache[target]
 }
 
 // effectiveDelayThreshold 融合“绝对上限”与“相对基线涨幅”，得到本条链路实际生效的延迟阈值(ms)。

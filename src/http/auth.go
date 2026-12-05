@@ -240,12 +240,16 @@ func AuthAgent(r *http.Request) bool {
 	return ok
 }
 
-// AgentSigned 请求是否带有效节点签名(用于决定是否加密响应)
+// AgentSigned 请求是否带【有效】节点签名(用于决定是否加密响应 / 下发完整配置)。
+// 必须真正验证 HMAC(而非仅凭 enc=1 标记), 否则任意已登录的非管理员用户只要附带 enc=1,
+// 即可跳过敏感字段脱敏并套取用集群令牌加密的完整配置(含 OAuth/邮件/Webhook 密钥)。
+// 这里用不消费 nonce 的校验, 避免与 AuthAgent 已做的 VerifySign 二次消费同一 nonce。
 func AgentSigned(r *http.Request) bool {
 	r.ParseForm()
-	// 注意: VerifySign 消耗 nonce, 仅在 AuthAgent 已通过后用于判别时,
-	// 这里直接复用其结果会二次消耗; 因此单独校验一次专用参数。
-	return r.FormValue("sign") != "" && r.FormValue("enc") == "1"
+	if r.FormValue("enc") != "1" {
+		return false
+	}
+	return g.VerifySignNoConsume(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign"))
 }
 
 func lastColon(s string) int {

@@ -196,6 +196,66 @@ func recoveryHoldElapsed(since, now time.Time, hold time.Duration) bool {
 	return !since.IsZero() && now.Sub(since) >= hold
 }
 
+// sweepLinkIncident 在 incidentMu 保护下完成单条链路本轮的事件状态机流转, 统一所有对
+// incidentState 字段的读写, 消除与 AckIncident / reloadOpenEvents 的数据竞争。
+// hadEvent 由调用方在加锁前读取 eventOf(key) 得出(避免 incidentMu→eventMu 死锁)。
+// 返回: recovered=本轮判定为恢复(需发恢复并结单), startEvent=本轮需要新发告警。
+func sweepLinkIncident(key string, haskey, healthy, muted, alertNow, recoveryNow, hadEvent bool, now time.Time) (recovered, startEvent bool) {
+	incidentMu.Lock()
+	defer incidentMu.Unlock()
+	st := incidentGetOrNewLocked(key)
+	if healthy {
+		if recoveryNow {
+			// 连续正常满 2 分钟才算恢复，期间仍按故障计，不会再开一个新事件。
+			if st.HealthySince.IsZero() {
+				st.HealthySince = now
+			}
+			if !recoveryHoldElapsed(st.HealthySince, now, recoveryHold) {
+				return false, false
+			}
+			seelog.Info("[func:MasterAlertSweep] recovered ", key)
+			recovered = true
+			st.BadSince = time.Time{}
+			st.MutedSkip = false
+			st.AckedUntil = time.Time{}
+		}
+		st.HealthySince = time.Time{}
+		masterSetStatus(key, true)
+		return recovered, false
+	}
+
+	// 异常。第一次见到只记状态，避免重启后把存量故障再通知一遍；这类链路恢复时也不发恢复。
+	st.HealthySince = time.Time{}
+	if !haskey {
+		masterSetStatus(key, false)
+		st.BadSince = now
+		seelog.Info("[func:MasterAlertSweep] baseline ", key, " down, skip notify")
+		return false, false
+	}
+	if alertNow {
+		masterSetStatus(key, false)
+		st.BadSince = now
+		st.AckedUntil = time.Time{}
+		if muted {
+			st.MutedSkip = true
+			seelog.Info("[func:MasterAlertSweep] ", key, " muted, notification skipped")
+		} else {
+			startEvent = true
+		}
+	} else if muted {
+		st.MutedSkip = true
+	} else if st.MutedSkip && !hadEvent {
+		// 屏蔽结束仍故障：这时才第一次通知，按新事件算，之后也会有对应的恢复
+		st.MutedSkip = false
+		startEvent = true
+		seelog.Info("[func:MasterAlertSweep] ", key, " mute expired but still down")
+	}
+	if startEvent {
+		seelog.Info("[func:MasterAlertSweep] alert ", key)
+	}
+	return false, startEvent
+}
+
 func masterTransition(seen, wasHealthy, nowHealthy bool) (alert, recovery bool) {
 	if !seen {
 		return false, false
@@ -258,6 +318,7 @@ func MasterAlertSweep() {
 	results := map[string]sweepResult{}
 	var resMu sync.Mutex
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16) // 限制并发拉取量, 超大集群也不会每轮炸出成百上千协程
 	for addr, member := range netMap {
 		if !member.Pingmesh {
 			continue
@@ -269,8 +330,15 @@ func MasterAlertSweep() {
 			continue
 		}
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(addr string) {
 			defer wg.Done()
+			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					seelog.Error("[func:MasterAlertSweep] fetch panic ", addr, " ", r)
+				}
+			}()
 			snap, ok := fetchAlertHealth(nodeHTTPEndpoint(addr), 4*time.Second)
 			resMu.Lock()
 			results[addr] = sweepResult{snap, ok}
@@ -368,7 +436,6 @@ func MasterAlertSweep() {
 			old, haskey := masterGetStatus(key)
 			healthy := h.OK
 			muted := h.Muted || IsGlobalMuted(addr, target)
-			st := incidentOf(key)
 			l := g.AlertLog{
 				Fromname:   snap.FromName,
 				Fromip:     addr,
@@ -395,55 +462,13 @@ func MasterAlertSweep() {
 			})
 
 			alertNow, recoveryNow := masterTransition(haskey, old, healthy)
-			if healthy {
-				if recoveryNow {
-					// 连续正常满 2 分钟才算恢复，期间仍按故障计，不会再开一个新事件。
-					if st.HealthySince.IsZero() {
-						st.HealthySince = now
-					}
-					if !recoveryHoldElapsed(st.HealthySince, now, recoveryHold) {
-						continue
-					}
-					seelog.Info("[func:MasterAlertSweep] recovered ", key)
-					delta.recovered = append(delta.recovered, key)
-					st.BadSince = time.Time{}
-					st.MutedSkip = false
-					st.AckedUntil = time.Time{}
-				}
-				st.HealthySince = time.Time{}
-				masterSetStatus(key, true)
-				continue
-			}
-
-			// 异常。第一次见到只记状态，避免重启后把存量故障再通知一遍；这类链路恢复时也不发恢复。
-			st.HealthySince = time.Time{}
-			if !haskey {
-				masterSetStatus(key, false)
-				st.BadSince = now
-				seelog.Info("[func:MasterAlertSweep] baseline ", key, " down, skip notify")
-				continue
-			}
-			startEvent := false
-			if alertNow {
-				masterSetStatus(key, false)
-				st.BadSince = now
-				st.AckedUntil = time.Time{}
-				if muted {
-					st.MutedSkip = true
-					seelog.Info("[func:MasterAlertSweep] ", key, " muted, notification skipped")
-				} else {
-					startEvent = true
-				}
-			} else if muted {
-				st.MutedSkip = true
-			} else if st.MutedSkip && eventOf(key) == "" {
-				// 屏蔽结束仍故障：这时才第一次通知，按新事件算，之后也会有对应的恢复
-				st.MutedSkip = false
-				startEvent = true
-				seelog.Info("[func:MasterAlertSweep] ", key, " mute expired but still down")
+			// 在加锁前读取 eventOf, 避免 incidentMu→eventMu 的加锁顺序倒置(reloadOpenEvents 的顺序相反)
+			hadEvent := eventOf(key) != ""
+			recovered, startEvent := sweepLinkIncident(key, haskey, healthy, muted, alertNow, recoveryNow, hadEvent, now)
+			if recovered {
+				delta.recovered = append(delta.recovered, key)
 			}
 			if startEvent {
-				seelog.Info("[func:MasterAlertSweep] alert ", key)
 				l.AvgDelay, l.Loss, l.Jitter = h.AvgDelay, h.Loss, h.Jitter
 				l.AlertType, l.Reason, l.Tag = classifyBreach(addr, target, r, breachFromHealth(h))
 				delta.newBad = append(delta.newBad, pendingNotify{log: l, rule: r, kind: "alert"})

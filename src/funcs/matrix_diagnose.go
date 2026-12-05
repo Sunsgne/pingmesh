@@ -9,6 +9,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/cihub/seelog"
 	"github.com/zenlenet/pingmesh/src/g"
 )
 
@@ -116,6 +117,7 @@ func collectAlertMatrixSnapshot() ([]meshCell, []string) {
 	results := map[string]resItem{}
 	var mu sync.Mutex
 	var wg sync.WaitGroup
+	sem := make(chan struct{}, 16) // 限制并发拉取量, 与主巡检一致, 避免大集群协程爆炸
 	for addr, member := range netMap {
 		if !member.Pingmesh {
 			continue
@@ -127,8 +129,15 @@ func collectAlertMatrixSnapshot() ([]meshCell, []string) {
 			continue
 		}
 		wg.Add(1)
+		sem <- struct{}{}
 		go func(addr string) {
 			defer wg.Done()
+			defer func() { <-sem }()
+			defer func() {
+				if r := recover(); r != nil {
+					seelog.Error("[func:collectAlertMatrixSnapshot] fetch panic ", addr, " ", r)
+				}
+			}()
 			snap, ok := fetchAlertHealth(nodeHTTPEndpoint(addr), 4*time.Second)
 			mu.Lock()
 			results[addr] = resItem{snap, ok}

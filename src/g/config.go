@@ -508,7 +508,15 @@ func SaveCloudConfig(url string) (Config, error) {
 		return config, err
 	}
 	defer resp.Body.Close()
-	body, err := io.ReadAll(resp.Body)
+	// 限制远端配置体积, 防止被篡改/异常的对端用超大响应撑爆内存
+	const maxConfigBytes = 32 << 20 // 32MB
+	body, err := io.ReadAll(io.LimitReader(resp.Body, maxConfigBytes+1))
+	if err != nil {
+		return config, err
+	}
+	if len(body) > maxConfigBytes {
+		return config, errors.New("远端配置过大, 拒绝采纳")
+	}
 	if IsEncryptedPayload(body) {
 		body, err = DecryptPayload(body, pwd)
 		if err != nil {
