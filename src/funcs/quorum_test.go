@@ -88,20 +88,26 @@ func TestQuorumElectionAndPartitionStepDown(t *testing.T) {
 		t.Fatal("partitioned minority leader MUST step down when quorum is lost!")
 	}
 
-	// 3) 分区期间再次尝试选主: 仅得 1/3 票, 严禁重新当选(零脑裂)
-	QuorumTick()
-	if g.IsActingMaster() {
-		t.Fatal("minority node MUST NOT elect itself during partition!")
+	// 3) 分区期间多次尝试选主: 仅得 1/3 票, 严禁重新当选且 Pre-Vote 不得抬高 Term(防恢复后打断健康主)
+	termBefore := g.GetElectionSnapshot().Term
+	for i := 0; i < 5; i++ {
+		QuorumTick()
+		if g.IsActingMaster() {
+			t.Fatal("minority node MUST NOT elect itself during partition!")
+		}
+	}
+	if after := g.GetElectionSnapshot().Term; after != termBefore {
+		t.Fatalf("Pre-Vote failed to prevent term inflation during partition: term %d -> %d", termBefore, after)
 	}
 
-	// 4) 分区恢复: 重新赢得法定多数并当选更高任期
+	// 4) 分区恢复: Pre-Vote 通过后正式递增 Term 并当选
 	atomic.StoreInt32(&partitioned, 0)
 	QuorumTick()
 	if !g.IsActingMaster() {
 		t.Fatal("expected to re-elect after partition heals")
 	}
-	if g.GetElectionSnapshot().Term <= st.Term {
-		t.Fatalf("expected strictly higher term after re-election, got %d <= %d", g.GetElectionSnapshot().Term, st.Term)
+	if g.GetElectionSnapshot().Term != termBefore+1 {
+		t.Fatalf("expected term=%d after clean re-election, got %d", termBefore+1, g.GetElectionSnapshot().Term)
 	}
 }
 

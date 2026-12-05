@@ -202,10 +202,14 @@ func TestPruneAndConcurrency(t *testing.T) {
 	today := time.Now().In(time.Local).Format("20060102")
 	_ = os.MkdirAll(filepath.Join(dir, oldDay), 0755)
 	_ = os.MkdirAll(filepath.Join(dir, today), 0755)
+	s.SetLiveFrom(time.Now().AddDate(0, 0, -40).Unix())
 
 	removed, err := s.Prune(30)
 	if err != nil || removed != 1 {
 		t.Fatalf("Prune(30) removed=%d err=%v, want 1", removed, err)
+	}
+	if s.Covers(time.Now().AddDate(0, 0, -35).Unix()) {
+		t.Fatal("Prune must advance liveFrom so pruned range is no longer reported as covered")
 	}
 	if _, err := os.Stat(filepath.Join(dir, oldDay)); !os.IsNotExist(err) {
 		t.Fatal("old day dir should be removed")
@@ -214,21 +218,31 @@ func TestPruneAndConcurrency(t *testing.T) {
 		t.Fatal("today dir should remain")
 	}
 
-	// 并发读写竞态测试
-	var wg sync.WaitGroup
+	// 并发读写+频繁 Flush 竞态测试(确保 Flush 期间查询绝不丢点)
 	now := time.Now().Unix()
-	wg.Add(2)
+	_ = s.AppendBatch([]Point{{Target: "10.0.0.9", Sample: Sample{Ts: now, AvgDelay: 12.3}}})
+	var wg sync.WaitGroup
+	wg.Add(3)
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 100; i++ {
-			_ = s.AppendBatch([]Point{{Target: "10.0.0.1", Sample: Sample{Ts: now + int64(i)*10, AvgDelay: 12.3}}})
+		for i := 1; i <= 50; i++ {
+			_ = s.AppendBatch([]Point{{Target: "10.0.0.9", Sample: Sample{Ts: now + int64(i)*10, AvgDelay: 12.3}}})
 		}
 	}()
 	go func() {
 		defer wg.Done()
-		for i := 0; i < 50; i++ {
-			_, _ = s.Query("10.0.0.1", now, now+1000)
-			_, _, _ = s.QueryAgg("10.0.0.1", now, now+1000, 60)
+		for i := 0; i < 20; i++ {
+			_ = s.Flush()
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 40; i++ {
+			pts, _ := s.Query("10.0.0.9", now, now+1000)
+			if len(pts) == 0 {
+				t.Errorf("Query dropped existing sample during concurrent Flush!")
+			}
+			_, _, _ = s.QueryAgg("10.0.0.9", now, now+1000, 60)
 			_ = s.Stats()
 		}
 	}()

@@ -67,6 +67,16 @@ func TestQuorumVoteSafetyAndPersistence(t *testing.T) {
 	if hbOld.OK || hbOld.Term != 2 {
 		t.Fatalf("stale heartbeat should be rejected, got %+v", hbOld)
 	}
+
+	// 6) Pre-Vote 不得修改本地 Term 或 VotedFor
+	ResetElectionStateForTest()
+	pv := HandleVoteRequest(VoteRequest{Term: 5, Candidate: "10.0.0.3:8899", Epoch: 10, PreVote: true})
+	if !pv.Granted {
+		t.Fatalf("pre-vote should be granted on clean voter, got %+v", pv)
+	}
+	if snap := GetElectionSnapshot(); snap.Term != 0 || snap.VotedFor != "" {
+		t.Fatalf("pre-vote must NOT mutate term or votedFor, got %+v", snap)
+	}
 }
 
 func TestVoterListIncludesAllMeshWitnesses(t *testing.T) {

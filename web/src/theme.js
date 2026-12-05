@@ -98,7 +98,15 @@ export const theme = createTheme({
         container: { alignItems: 'flex-start' },
         paper: {
           borderRadius: 14, marginTop: '6vh',
-          '@media (max-width:600px)': { margin: '3vh 10px 10px', width: 'calc(100% - 20px)', maxWidth: 'calc(100% - 20px) !important', borderRadius: 12 },
+          '@media (max-width:600px)': {
+            '&:not(.MuiDialog-paperFullScreen)': {
+              margin: '3vh 10px 10px', width: 'calc(100% - 20px)', maxWidth: 'calc(100% - 20px) !important', borderRadius: 12,
+            },
+            '&.MuiDialog-paperFullScreen': {
+              margin: 0, width: '100%', maxWidth: '100% !important', borderRadius: 0,
+              paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)',
+            },
+          },
         },
       },
     },

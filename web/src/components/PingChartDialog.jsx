@@ -15,25 +15,34 @@ const coarsePointer = () => typeof window !== 'undefined' && window.matchMedia &
 
 function calcSummary(d) {
   if (!d || !Array.isArray(d.avgdelay) || d.avgdelay.length === 0) return null;
-  let sumD = 0; let okN = 0; let maxD = 0; let sumL = 0; let maxL = 0;
+  let sumD = 0; let okN = 0; let maxD = 0; let sumL = 0; let maxL = 0; let lossN = 0;
   const n = d.avgdelay.length;
   for (let i = 0; i < n; i++) {
-    const l = Number((d.losspk && d.losspk[i]) || 0);
-    const avg = Number(d.avgdelay[i] || 0);
-    sumL += l;
-    if (l > maxL) maxL = l;
-    if (l < 100 && avg > 0) {
+    const rawL = d.losspk && d.losspk[i];
+    const rawA = d.avgdelay[i];
+    const hasL = rawL !== undefined && rawL !== null && rawL !== '' && rawL !== '-';
+    const hasA = rawA !== undefined && rawA !== null && rawA !== '' && rawA !== '-';
+    const l = hasL ? Number(rawL) : NaN;
+    const avg = hasA ? Number(rawA) : NaN;
+    if (Number.isFinite(l)) {
+      sumL += l;
+      lossN++;
+      if (l > maxL) maxL = l;
+    }
+    if ((!Number.isFinite(l) || l < 100) && Number.isFinite(avg) && avg > 0) {
       sumD += avg;
       okN++;
       if (avg > maxD) maxD = avg;
     }
   }
+  const validPoints = Math.max(lossN, okN);
+  if (validPoints === 0) return null;
   return {
     avgDelay: okN ? sumD / okN : 0,
     maxDelay: maxD,
-    avgLoss: n ? sumL / n : 0,
+    avgLoss: lossN ? sumL / lossN : 0,
     maxLoss: maxL,
-    points: n,
+    points: validPoints,
   };
 }
 

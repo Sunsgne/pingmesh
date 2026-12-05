@@ -32,6 +32,9 @@ type VoteRequest struct {
 	Term      uint64 `json:"term"`
 	Candidate string `json:"candidate"`
 	Epoch     int64  `json:"epoch"`
+	// PreVote=true 时仅试探能否拿到法定多数, 投票方与候选方均不推进或持久化 Term,
+	// 防止被网络隔离的少数派节点持续抬高 Term 并在分区恢复后打断健康领导者(Raft §9.6)。
+	PreVote bool `json:"pre_vote,omitempty"`
 }
 
 type VoteResponse struct {
@@ -278,16 +281,7 @@ func HandleVoteRequest(req VoteRequest) VoteResponse {
 		}
 	}
 
-	// 3) 看到更高任期: 推进本地任期、清空投票记录并退位
-	if req.Term > electionSt.Term {
-		electionSt.Term = req.Term
-		electionSt.VotedFor = ""
-		electionSt.Leader = ""
-		SetActingMaster(false)
-		saveElectionLocked()
-	}
-
-	// 4) 日志/配置纪元新鲜度校验: 拒绝配置落后于本节点的候选者
+	// 3) 配置纪元新鲜度校验: 拒绝配置落后于本节点的候选者(放在推进任期之前, PreVote 与正式投票共用)
 	if req.Epoch < localEpoch {
 		return VoteResponse{
 			Term:    electionSt.Term,
@@ -295,6 +289,30 @@ func HandleVoteRequest(req VoteRequest) VoteResponse {
 			Leader:  electionSt.Leader,
 			Reason:  "stale_epoch",
 		}
+	}
+
+	// Pre-Vote 阶段: 只做合法性判定, 不修改 Term / VotedFor / 落盘
+	if req.PreVote {
+		granted := req.Term > electionSt.Term || electionSt.VotedFor == "" || electionSt.VotedFor == req.Candidate
+		reason := ""
+		if !granted {
+			reason = "already_voted"
+		}
+		return VoteResponse{
+			Term:    electionSt.Term,
+			Granted: granted,
+			Leader:  electionSt.Leader,
+			Reason:  reason,
+		}
+	}
+
+	// 4) 看到更高任期: 推进本地任期、清空投票记录并退位
+	if req.Term > electionSt.Term {
+		electionSt.Term = req.Term
+		electionSt.VotedFor = ""
+		electionSt.Leader = ""
+		SetActingMaster(false)
+		saveElectionLocked()
 	}
 
 	// 5) 每任期最多投一票
