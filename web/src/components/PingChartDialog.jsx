@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Button, Dialog, DialogContent, DialogTitle, IconButton, Stack, Tab, Tabs, TextField, Typography } from '@mui/material';
+import { Box, Button, Dialog, DialogContent, DialogTitle, IconButton, Stack, Tab, Tabs, TextField, Typography, useMediaQuery } from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
 import EChart from './EChart';
 import { Badge, Spinner } from './ui';
@@ -187,8 +187,9 @@ export default function PingChartDialog({ chart, onClose }) {
     },
   }), [chart]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const fullScreen = useMediaQuery('(max-width:600px)');
   return (
-    <Dialog open={!!chart} onClose={onClose} fullWidth maxWidth={false} PaperProps={{ sx: { maxWidth: 1240 } }}>
+    <Dialog open={!!chart} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth={false} PaperProps={{ sx: { maxWidth: 1240 } }}>
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', borderBottom: `1px solid ${palette.border}`, py: 1.5, px: 2.5, gap: 1.5 }}>
         <Box component="span" sx={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 700 }}>
           {chart ? chart.title : '历史曲线'}
