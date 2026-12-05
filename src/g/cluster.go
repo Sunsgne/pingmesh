@@ -146,14 +146,10 @@ func IsSelfEndpoint(ep string) bool {
 	if ep == "" {
 		return false
 	}
-	host := ep
-	if i := strings.LastIndex(ep, ":"); i >= 0 {
-		host = ep[:i]
-	}
 	CfgLock.RLock()
 	addr := Cfg.Addr
 	CfgLock.RUnlock()
-	return host == addr
+	return endpointHasAddr(ep, addr)
 }
 
 // WebUIEnabled 本节点是否开放 Web 管理页面:
