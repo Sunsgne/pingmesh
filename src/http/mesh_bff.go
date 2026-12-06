@@ -334,6 +334,12 @@ func configMeshBFFRoutes() {
 			if !useRange && !fresh {
 				if snaps, snapAt := funcs.LatestHealthSnapshots(); len(snaps) > 0 && time.Since(snapAt) <= 25*time.Second {
 					source = "master-cache"
+					type linkMetric struct {
+						D float64 `json:"d"`
+						L float64 `json:"l"`
+						J float64 `json:"j"`
+					}
+					metricsMap := make(map[string]map[string]linkMetric, len(members))
 					for _, m := range members {
 						snap, ok := snaps[m.Addr]
 						if !ok {
@@ -341,6 +347,7 @@ func configMeshBFFRoutes() {
 							continue
 						}
 						row := make(map[string]string, len(m.Topology))
+						mrow := make(map[string]linkMetric, len(m.Topology))
 						for _, rule := range m.Topology {
 							t := rule["Addr"]
 							if t == "" || t == m.Addr {
@@ -352,9 +359,11 @@ func configMeshBFFRoutes() {
 								} else {
 									row[t] = "false"
 								}
+								mrow[t] = linkMetric{D: h.AvgDelay, L: h.Loss, J: h.Jitter}
 							}
 						}
 						statusMap[m.Addr] = row
+						metricsMap[m.Addr] = mrow
 					}
 					sort.Strings(failed)
 					out := map[string]interface{}{
@@ -363,6 +372,7 @@ func configMeshBFFRoutes() {
 						"epoch":       epoch,
 						"generatedAt": snapAt.Format("2006-01-02 15:04:05"),
 						"links":       statusMap,
+						"metrics":     metricsMap,
 						"failed":      failed,
 						"diagnosis":   funcs.CurrentMatrixDiagnosis(),
 					}
