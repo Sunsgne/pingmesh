@@ -20,31 +20,34 @@ const RING_R = 228;
 
 // 按节点名称 IATA/城市前缀自动归类区域(未显式分组时也能自然聚类成地理扇区)
 const REGIONS = [
-  { id: 'cn', label: '中国大陆', color: '#38bdf8', re: /^(PEK|PVG|SHA|CAN|SZX|CTU|HGH|NKG|WUH|XIY|BJS|CSX|DLC|TSN)/i },
-  { id: 'hktw', label: '港澳台', color: '#a78bfa', re: /^(HKG|TPE|MFM|KHH)/i },
-  { id: 'sea', label: '东南亚', color: '#34d399', re: /^(SIN|SGP|KUL|BKK|SGN|CGK|MNL|HAN)/i },
-  { id: 'nea', label: '日韩', color: '#f472b6', re: /^(TYO|NRT|HND|OSA|KIX|SEL|ICN|PUS)/i },
-  { id: 'global', label: '欧美海外', color: '#fbbf24', re: /^(LAX|SJC|SEA|NYC|EWR|IAD|DFW|ORD|MIA|FRA|LON|LHR|AMS|PAR|CDG|SYD|YYZ)/i },
+  { id: 'cn', label: '中国大陆', light: '#0284c7', dark: '#38bdf8', re: /^(PEK|PVG|SHA|CAN|SZX|CTU|HGH|NKG|WUH|XIY|BJS|CSX|DLC|TSN)/i },
+  { id: 'hktw', label: '港澳台', light: '#6366f1', dark: '#a78bfa', re: /^(HKG|TPE|MFM|KHH)/i },
+  { id: 'sea', label: '东南亚', light: '#059669', dark: '#34d399', re: /^(SIN|SGP|KUL|BKK|SGN|CGK|MNL|HAN)/i },
+  { id: 'nea', label: '日韩', light: '#db2777', dark: '#f472b6', re: /^(TYO|NRT|HND|OSA|KIX|SEL|ICN|PUS)/i },
+  { id: 'global', label: '欧美海外', light: '#d97706', dark: '#fbbf24', re: /^(LAX|SJC|SEA|NYC|EWR|IAD|DFW|ORD|MIA|FRA|LON|LHR|AMS|PAR|CDG|SYD|YYZ)/i },
 ];
-const FALLBACK_REGION = { id: 'other', label: '其他节点', color: '#818cf8' };
+const FALLBACK_REGION = { id: 'other', label: '其他节点', light: '#4f46e5', dark: '#818cf8' };
 
-function regionOf(node) {
+function regionOf(node, dark) {
   const name = (node && node.name) || '';
   for (let i = 0; i < REGIONS.length; i++) {
-    if (REGIONS[i].re.test(name)) return REGIONS[i];
+    if (REGIONS[i].re.test(name)) {
+      const r = REGIONS[i];
+      return { id: r.id, label: r.label, color: dark ? r.dark : r.light };
+    }
   }
-  return FALLBACK_REGION;
+  return { id: FALLBACK_REGION.id, label: FALLBACK_REGION.label, color: dark ? FALLBACK_REGION.dark : FALLBACK_REGION.light };
 }
 
-// 延迟色阶(聚焦或悬停链路时呈现真实专线质量层次)
+// 延迟色阶(深浅画布分别校色, 浅色下采用高对比宝石色系确保白底清晰锐利)
 function latencyColor(ms, bad, pending, dark) {
-  if (bad) return '#fb7185';
-  if (pending) return dark ? '#475569' : '#94a3b8';
-  if (ms == null || !(ms > 0)) return dark ? '#2dd4bf' : '#10b981';
-  if (ms < 30) return '#34d399';   // 同城/近距离 <30ms
-  if (ms < 80) return '#38bdf8';   // 国内/亚洲短途 30-80ms
-  if (ms < 150) return '#818cf8';  // 亚洲长途/跨洋 80-150ms
-  return '#fbbf24';                // 跨洲远程 ≥150ms
+  if (bad) return dark ? '#fb7185' : '#e11d48';
+  if (pending) return dark ? '#475569' : '#cbd5e1';
+  if (ms == null || !(ms > 0)) return dark ? '#2dd4bf' : '#059669';
+  if (ms < 30) return dark ? '#34d399' : '#059669';   // 同城/近距离 <30ms
+  if (ms < 80) return dark ? '#38bdf8' : '#0284c7';   // 国内/亚洲短途 30-80ms
+  if (ms < 150) return dark ? '#818cf8' : '#4f46e5';  // 亚洲长途/跨洋 80-150ms
+  return dark ? '#fbbf24' : '#d97706';                // 跨洲远程 ≥150ms
 }
 
 function fmtDelay(ms) {
@@ -88,7 +91,8 @@ export default function TopoCanvas({
   model, st, state, metrics, onSelectNode, onClickEdge, onDrillGroup,
 }) {
   const wrapRef = useRef(null);
-  const [dark, setDark] = useState(() => loadPref('sp-topo-dark', true) !== false);
+  // 默认浅色画布与平台整体视觉统一; 保留右上角按钮随时切深色大屏模式
+  const [dark, setDark] = useState(() => loadPref('sp-topo-theme', 'light') === 'dark');
   const [hoverNode, setHoverNode] = useState('');
   const [hoverEdge, setHoverEdge] = useState(null);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
@@ -99,7 +103,7 @@ export default function TopoCanvas({
   const dragStart = useRef(null);
   const [, setAsnTick] = useState(0);
 
-  const toggleDark = () => setDark((d) => { savePref('sp-topo-dark', !d); return !d; });
+  const toggleDark = () => setDark((d) => { savePref('sp-topo-theme', !d ? 'dark' : 'light'); return !d; });
 
   useEffect(() => {
     const onFs = () => setIsFs(document.fullscreenElement === wrapRef.current);
@@ -207,7 +211,7 @@ export default function TopoCanvas({
     // 按地理区域有序排列节点, 让同区域机房自然相邻
     const regOrder = { cn: 0, hktw: 1, sea: 2, nea: 3, global: 4, other: 5 };
     const visList = Object.keys(vis)
-      .map((addr) => ({ ...nodes[addr], ctx: vis[addr] === 2, region: regionOf(nodes[addr]) }))
+      .map((addr) => ({ ...nodes[addr], ctx: vis[addr] === 2, region: regionOf(nodes[addr], dark) }))
       .sort((a, b) => {
         const ra = regOrder[a.region.id] ?? 9;
         const rb = regOrder[b.region.id] ?? 9;
@@ -306,7 +310,7 @@ export default function TopoCanvas({
       totalDirLinks,
       avgRtt: rttN > 0 ? rttSum / rttN : null,
     };
-  }, [model, st, state, metrics]);
+  }, [model, st, state, metrics, dark]);
 
   // 聚焦节点 = 悬停优先, 其次是工具栏/右侧列表选中的 qAddr
   const activeId = hoverNode || (!layout.isGroupView ? state.qAddr : '');
@@ -330,7 +334,7 @@ export default function TopoCanvas({
     return { map, links: Object.keys(map).length, avg: cnt ? sum / cnt : null, badCnt };
   }, [activeId, layout]);
 
-  // 画布配色(深色 NOC 工作室 vs 浅色极简)
+  // 画布配色(默认浅色平台同源画布: 与 #f1f5f9 / #ffffff / #4f46e5 完美融合; 可选深色大屏模式)
   const T = dark ? {
     bg: 'radial-gradient(ellipse 85% 80% at 50% 48%, #131c33 0%, #0b1120 68%, #070b14 100%)',
     dot: 'rgba(148,163,184,0.12)',
@@ -342,28 +346,32 @@ export default function TopoCanvas({
     nodeCore: '#0f172a',
     centerBg: 'rgba(11,17,32,0.88)',
     centerStroke: 'rgba(148,163,184,0.18)',
+    centerShadow: 'none',
     hudBg: 'rgba(15,23,42,0.78)',
     hudBorder: 'rgba(148,163,184,0.16)',
+    hudShadow: 'none',
     hudText: '#e2e8f0',
     hudSub: '#94a3b8',
     chordBase: '#38bdf8',
     pillBg: 'rgba(15,23,42,0.92)',
   } : {
-    bg: 'radial-gradient(ellipse 85% 80% at 50% 48%, #ffffff 0%, #f8fafc 72%, #f1f5f9 100%)',
-    dot: 'rgba(100,116,139,0.15)',
-    guide: 'rgba(100,116,139,0.13)',
-    orbit: 'rgba(100,116,139,0.16)',
+    bg: 'radial-gradient(ellipse 80% 78% at 50% 48%, #ffffff 0%, #f8faff 56%, #eef2ff 100%)',
+    dot: 'rgba(99,102,241,0.14)',
+    guide: 'rgba(99,102,241,0.11)',
+    orbit: 'rgba(99,102,241,0.16)',
     label: '#0f172a',
     labelDim: '#cbd5e1',
     sub: '#64748b',
     nodeCore: '#ffffff',
-    centerBg: 'rgba(255,255,255,0.92)',
-    centerStroke: 'rgba(148,163,184,0.28)',
-    hudBg: 'rgba(255,255,255,0.88)',
+    centerBg: 'rgba(255,255,255,0.95)',
+    centerStroke: 'rgba(99,102,241,0.22)',
+    centerShadow: 'drop-shadow(0 6px 18px rgba(79,70,229,0.10))',
+    hudBg: 'rgba(255,255,255,0.92)',
     hudBorder: '#e2e8f0',
+    hudShadow: '0 2px 8px rgba(15,23,42,0.05)',
     hudText: '#0f172a',
     hudSub: '#64748b',
-    chordBase: '#0ea5e9',
+    chordBase: '#6366f1',
     pillBg: 'rgba(255,255,255,0.96)',
   };
 
@@ -425,8 +433,8 @@ export default function TopoCanvas({
 
   // 概览态基础透明度: 链路越多越轻盈如丝, 有告警时健康链路退居幕后
   const overviewOpacity = layout.badEdges > 0
-    ? (dark ? 0.06 : 0.09)
-    : (layout.edges.length > 100 ? (dark ? 0.14 : 0.19) : (dark ? 0.28 : 0.34));
+    ? (dark ? 0.06 : 0.07)
+    : (layout.edges.length > 100 ? (dark ? 0.14 : 0.13) : (dark ? 0.28 : 0.26));
 
   return (
     <Box
@@ -545,9 +553,9 @@ export default function TopoCanvas({
 
         {/* 中心遥测徽标(既优雅收口圆心交汇, 又一眼给出全网/聚焦节点关键指标) */}
         {layout.nodes.length > 0 && (
-        <g style={{ pointerEvents: 'none' }}>
+        <g style={{ pointerEvents: 'none', filter: T.centerShadow }}>
           <circle cx={CX} cy={CY} r={58} fill={T.centerBg} stroke={T.centerStroke} strokeWidth="1.2" />
-          <circle cx={CX} cy={CY} r={51} fill="none" stroke={layout.badEdges > 0 ? 'rgba(244,63,94,0.35)' : 'rgba(16,185,129,0.28)'} strokeWidth="1" strokeDasharray="3 4" />
+          <circle cx={CX} cy={CY} r={51} fill="none" stroke={layout.badEdges > 0 ? 'rgba(225,29,72,0.38)' : (dark ? 'rgba(16,185,129,0.28)' : 'rgba(99,102,241,0.28)')} strokeWidth="1" strokeDasharray="3 4" />
           {activeNode && peerInfo ? (
             <>
               <text x={CX} y={CY - 14} textAnchor="middle" fill={T.sub} fontSize="10" fontWeight="600" letterSpacing="0.06em">
@@ -676,7 +684,7 @@ export default function TopoCanvas({
         data-topo-interactive="1"
         sx={{
           position: 'absolute', top: 12, left: 12, px: 1.5, py: 0.75, borderRadius: '10px',
-          bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, backdropFilter: 'blur(10px)',
+          bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(10px)',
           display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap', maxWidth: 'calc(100% - 140px)',
         }}
       >
@@ -711,7 +719,7 @@ export default function TopoCanvas({
         data-topo-interactive="1"
         sx={{
           position: 'absolute', top: 12, right: 12, p: '3px', borderRadius: '10px',
-          bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, backdropFilter: 'blur(10px)',
+          bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(10px)',
           display: 'flex', alignItems: 'center', gap: '2px',
         }}
       >
@@ -742,7 +750,7 @@ export default function TopoCanvas({
       >
         <Box sx={{
           display: 'inline-flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap',
-          px: 1.25, py: 0.5, borderRadius: '8px', bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, backdropFilter: 'blur(8px)',
+          px: 1.25, py: 0.5, borderRadius: '8px', bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(8px)',
         }}>
           {activeRegions.map((reg) => (
             <Box key={reg.id} sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
@@ -753,9 +761,12 @@ export default function TopoCanvas({
         </Box>
         <Box sx={{
           display: { xs: 'none', sm: 'inline-flex' }, alignItems: 'center', gap: 1.25,
-          px: 1.25, py: 0.5, borderRadius: '8px', bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, backdropFilter: 'blur(8px)',
+          px: 1.25, py: 0.5, borderRadius: '8px', bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(8px)',
         }}>
-          {[['<30ms', '#34d399'], ['30-80ms', '#38bdf8'], ['80-150ms', '#818cf8'], ['≥150ms', '#fbbf24'], ['告警', '#fb7185']].map(([lbl, c]) => (
+          {(dark
+            ? [['<30ms', '#34d399'], ['30-80ms', '#38bdf8'], ['80-150ms', '#818cf8'], ['≥150ms', '#fbbf24'], ['告警', '#fb7185']]
+            : [['<30ms', '#059669'], ['30-80ms', '#0284c7'], ['80-150ms', '#4f46e5'], ['≥150ms', '#d97706'], ['告警', '#e11d48']]
+          ).map(([lbl, c]) => (
             <Box key={lbl} sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
               <Box sx={{ width: 10, height: 2, borderRadius: 1, bgcolor: c }} />
               <Typography sx={{ fontSize: 10.5, color: T.hudSub, fontFamily: mono }}>{lbl}</Typography>
