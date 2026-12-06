@@ -1,20 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { useMediaQuery } from '@mui/material';
 import {
   Autocomplete, Box, Button, Checkbox, FormControlLabel, MenuItem, Select, Stack, Switch, TextField,
 } from '@mui/material';
 import { Badge, EmptyState, Mono, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
 import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
-import EChart from '../components/EChart';
-import { asnLookup, getJSON, proxyTopologyUrl, rangeQueryString, runPool } from '../api';
+import { getJSON, proxyTopologyUrl, rangeQueryString, runPool } from '../api';
 import { useApp } from '../boot';
 import { palette } from '../theme';
-import { applyStatus, baseOption, buildGraph, buildModel } from './topology/graph';
+import { applyStatus, buildModel } from './topology/graph';
+import TopoCanvas from './topology/TopoCanvas';
 import DiagDialog from './topology/DiagDialog';
 
 const STATE_KEY = 'sp-topo-state';
 const NARROW = '@media (max-width: 960px)';
-const chartBoxSx = { height: 'calc(100vh - 270px)', minHeight: 420, [NARROW]: { height: '56vh', minHeight: 360 } };
+const chartBoxSx = { height: 'calc(100vh - 295px)', minHeight: 500, [NARROW]: { height: '56vh', minHeight: 380 } };
 
 function initialState(model) {
   let state = null;
@@ -86,12 +85,12 @@ export default function Topology({ config: cfg }) {
   const empty = model.count === 0;
   const [state, setState] = useState(() => initialState(model));
   const [status, setStatus] = useState({});
+  const [linkMetrics, setLinkMetrics] = useState(null);
   const [topoDiag, setTopoDiag] = useState(null);
   const [sound, setSound] = useState(true);
   const soundRef = useRef(sound);
   soundRef.current = sound;
   const [diag, setDiag] = useState(null);
-  const lastGood = useRef({ data: [], links: [] });
 
   const { navigate } = useApp();
   const sources = useMemo(() => Object.keys(model.nodes).filter((a) => model.nodes[a].source), [model]);
@@ -130,6 +129,7 @@ export default function Topology({ config: cfg }) {
             else next[a] = { st: 'fail' };
           });
           setStatus(next);
+          setLinkMetrics(res.metrics || null);
           if (res.diagnosis) setTopoDiag(res.diagnosis);
           return;
         }
@@ -162,68 +162,32 @@ export default function Topology({ config: cfg }) {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const st = useMemo(() => applyStatus(model, status), [model, status]);
-  const phone = useMediaQuery('(max-width:600px)');
-  // 手机屏幕节点缩小到约 60%, 环形布局放得下
-  const drawCfg = useMemo(() => (phone
-    ? { ...topoCfg, Tsymbolsize: String(Math.round((parseInt(topoCfg.Tsymbolsize, 10) || 70) * 0.6)) }
-    : topoCfg), [topoCfg, phone]);
-  const graph = useMemo(() => buildGraph(model, st, state, drawCfg), [model, st, state, drawCfg]);
-  if (!graph.error) lastGood.current = graph;
-  const shown = graph.error ? lastGood.current : graph;
-
-  const option = useMemo(() => {
-    const o = baseOption();
-    o.series[0].data = shown.data;
-    o.series[0].links = shown.links;
-    // 手机屏幕: 给环形布局留出标签空间, 避免边缘节点被裁掉
-    if (phone) Object.assign(o.series[0], { left: 44, right: 44, top: 44, bottom: 28 });
-    return o;
-  }, [shown, phone]);
 
   useEffect(() => {
     if (empty) return;
     if (st.hasAlert && soundRef.current && !window.__alertAudio) startAlarm(topoCfg.Tsound || '/alert-soft.wav');
-  }, [graph]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [st.hasAlert]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const onSound = (e) => {
     setSound(e.target.checked);
     if (!e.target.checked) stopAlarm();
   };
 
-  const onEvents = {
-    // 点击: 连线 → 告警判定诊断; 聚合视图的分组 → 下钻
-    click: (p) => {
-      if (p.dataType === 'edge') {
-        if (!p.data || !p.data._diag) return;
-        setDiag({ from: p.data._from, to: p.data._to, fromName: p.data._fromName, toName: p.data._toName });
-        return;
-      }
-      if (p.dataType === 'node' && p.data && p.data._group) update({ view: 'all', group: p.data._group });
-    },
-    // 悬浮时按需查询 ASN(有缓存), 避免大规模拓扑一次性发起上百个查询
-    mouseover: (p) => {
-      if (p.dataType === 'node' && p.data && p.data._addr) asnLookup(p.data._addr);
-    },
-  };
-
   const grouped = state.view === 'group';
   const nodeOptions = useMemo(() => [''].concat(model.nodeOpts.map((o) => o.addr)), [model]);
   const failCount = sources.filter((a) => status[a] && status[a].st === 'fail').length;
-  const staleBanner = !empty && (graph.error || failCount > 0);
-  const overlayText = graph.error || (shown.data && shown.data.length === 0 ? '当前筛选条件下没有匹配的节点 / 链路' : '');
+  const staleBanner = !empty && failCount > 0;
 
   return (
     <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 280px', gap: 2, alignItems: 'start', [NARROW]: { gridTemplateColumns: '1fr' } }}>
-      <Panel title="拓扑" sub="实线 = 正常，红色虚线 = 告警；点击连线查看诊断 · 链路颜色按所选时间窗口内的告警判定" sx={{ minWidth: 0 }}>
+      <Panel title="全球骨干拓扑" sub="悬停或点击节点聚焦 17 条直连与实时延迟 · 点击任意连线查看告警诊断 · 支持滚轮缩放与拖拽" sx={{ minWidth: 0 }}>
         {staleBanner && (
           <Box sx={{
             mb: 1.5, px: 1.5, py: 1, borderRadius: 1.5, bgcolor: '#fffbeb', border: '1px solid #fde68a',
             color: '#92400e', fontSize: 12.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap',
           }}>
             <span>
-              {graph.error
-                ? '拓扑渲染数据过期（当前沿用上次有效视图）'
-                : `${failCount} / ${sources.length} 个探测节点状态拉取失败，图中部分连线可能不是最新状态`}
+              {`${failCount} / ${sources.length} 个探测节点状态拉取失败，图中部分连线可能不是最新状态`}
             </span>
             <Button size="small" variant="outlined" onClick={() => tw.refresh()}
               sx={{ py: '2px', px: 1.25, fontSize: 12, minWidth: 0, color: '#92400e', borderColor: '#f59e0b' }}>
@@ -281,26 +245,16 @@ export default function Topology({ config: cfg }) {
             </Box>
           ) : (
             <Box sx={{ ...chartBoxSx, position: 'relative' }}>
-              <Box component="svg" viewBox="0 0 400 400" preserveAspectRatio="xMidYMid meet" aria-hidden
-                sx={{ position: 'absolute', inset: 0, width: '100%', height: '100%', pointerEvents: 'none', opacity: 0.5 }}>
-                {[60, 100, 140, 178].map((r) => (
-                  <circle key={r} cx={200} cy={200} r={r} fill="none" stroke="#e2e8f0" strokeWidth={1} />
-                ))}
-                {Array.from({ length: 12 }).map((_, k) => {
-                  const a = (k * 30 - 90) * (Math.PI / 180);
-                  return <line key={k} x1={200} y1={200} x2={200 + 178 * Math.cos(a)} y2={200 + 178 * Math.sin(a)} stroke="#eef2f7" strokeWidth={1} />;
-                })}
-              </Box>
-              <Box sx={{ position: 'relative', height: '100%' }}>
-                <EChart option={option} notMerge={false} height="100%" onEvents={onEvents} />
-              </Box>
+              <TopoCanvas
+                model={model}
+                st={st}
+                state={state}
+                metrics={linkMetrics}
+                onSelectNode={(addr) => update({ view: 'all', qAddr: state.qAddr === addr ? '' : addr })}
+                onClickEdge={(edge) => setDiag(edge)}
+                onDrillGroup={(grp) => update({ view: 'all', group: grp })}
+              />
             </Box>
-          )}
-          {!empty && overlayText && (
-            <EmptyState sx={{ position: 'absolute', left: 0, right: 0, top: '45%', pointerEvents: 'none', fontSize: 14 }}>{overlayText}</EmptyState>
-          )}
-          {!empty && graph.hint && (
-            <Box sx={{ position: 'absolute', left: 18, bottom: 10, fontSize: 14 }}>{graph.hint}</Box>
           )}
         </Box>
       </Panel>
