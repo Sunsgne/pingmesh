@@ -326,7 +326,7 @@ func configApiRoutes() {
 	// 告警健康快照: 主节点汇总各探测节点状态后统一发通知
 	http.HandleFunc("/api/alerthealth.json", func(w http.ResponseWriter, r *http.Request) {
 		if !AuthData(r) {
-			deny(w)
+			denyFor(w, r)
 			return
 		}
 		RenderJson(w, funcs.LocalAlertHealth())

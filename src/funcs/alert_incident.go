@@ -471,8 +471,9 @@ func ApplyAlertState(p AlertStatePayload) error {
 
 // probeDownNotice 探针节点失联通知项
 type probeDownNotice struct {
-	Addr string
-	Name string
+	Addr   string
+	Name   string
+	Reason string
 }
 
 // sweepDelta 一轮巡检里状态真正变化的链路与探针。
@@ -706,18 +707,30 @@ func settleEvents(d sweepDelta) {
 			Members: map[string]string{}, Resolved: map[string]bool{},
 		}
 		var names, lines []string
+		clockSkewCount := 0
 		for _, p := range d.newProbeBad {
 			k := probeKeyPrefix + p.Addr
 			label := endLabel(p.Addr, p.Name)
 			ev.Members[k] = label + " (" + p.Addr + ")"
 			eventOfLink[k] = ev.ID
 			names = append(names, label)
-			lines = append(lines, label+" ("+p.Addr+") 连续多次无法拉取探测快照，请检查节点进程或网络连通性")
+			if p.Reason != "" {
+				lines = append(lines, label+" ("+p.Addr+") "+p.Reason)
+				if strings.Contains(p.Reason, "时钟偏差") {
+					clockSkewCount++
+				}
+			} else {
+				lines = append(lines, label+" ("+p.Addr+") 连续多次无法拉取探测快照，请检查节点进程或网络连通性")
+			}
 		}
 		sort.Strings(names)
 		sort.Strings(lines)
 		ev.Headline = "探针离线 " + strings.Join(names, "、")
-		ev.Judgment = "主节点连续多轮无法访问该探针的 HTTP 采集接口（可能进程异常、端口阻断或节点失联）。"
+		if clockSkewCount == len(d.newProbeBad) {
+			ev.Judgment = "主节点与探针之间系统时钟偏差超过签名窗口（±300s），请检查双方 NTP 同步或虚拟化宿主机校时。"
+		} else {
+			ev.Judgment = "主节点连续多轮无法访问该探针的 HTTP 采集接口（可能进程异常、端口阻断、时钟偏差或节点失联）。"
+		}
 		ev.Lines = lines
 		openEvents[ev.ID] = ev
 		saveEvent(ev, false)

@@ -138,7 +138,7 @@ func collectAlertMatrixSnapshot() ([]meshCell, []string) {
 					seelog.Error("[func:collectAlertMatrixSnapshot] fetch panic ", addr, " ", r)
 				}
 			}()
-			snap, ok := fetchAlertHealth(nodeHTTPEndpoint(addr), 4*time.Second)
+			snap, ok, _ := fetchAlertHealth(nodeHTTPEndpoint(addr), 4*time.Second)
 			mu.Lock()
 			results[addr] = resItem{snap, ok}
 			mu.Unlock()

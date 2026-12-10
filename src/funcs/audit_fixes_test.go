@@ -2,6 +2,8 @@ package funcs
 
 import (
 	"database/sql"
+	"errors"
+	"net/http"
 	"strings"
 	"testing"
 	"time"
@@ -111,6 +113,41 @@ func TestProbeDownEventAndRecovery(t *testing.T) {
 	})
 	if count(*sent, "digest_recovery") != 1 {
 		t.Fatalf("expected 1 probe recovery, got %d", count(*sent, "digest_recovery"))
+	}
+}
+
+func TestProbeDownClockSkewReason(t *testing.T) {
+	resp := &http.Response{
+		StatusCode: http.StatusUnauthorized,
+		Header: http.Header{
+			"X-Pingmesh-Auth-Reason": []string{"clock_skew"},
+			"X-Pingmesh-Clock-Skew":  []string{"-32207"},
+		},
+	}
+	reason := probeHTTPErrorReason(resp, nil)
+	if !strings.Contains(reason, "时钟偏差") || !strings.Contains(reason, "-32207") {
+		t.Fatalf("expected clock skew diagnosis, got %q", reason)
+	}
+	if r := probeHTTPErrorReason(nil, errors.New("dial tcp 10.100.1.15:8899: connect: connection refused")); !strings.Contains(r, "拒绝连接") {
+		t.Fatalf("expected refused diagnosis, got %q", r)
+	}
+
+	sent := resetEvents(t)
+	all := present("PROBE|10.100.1.15")
+	t0 := time.Date(2026, 12, 10, 6, 24, 33, 0, time.Local)
+	settleEvents(sweepDelta{
+		newProbeBad: []probeDownNotice{{Addr: "10.100.1.15", Name: "PEK-BJHK", Reason: reason}},
+		present:     all, now: t0,
+	})
+	if count(*sent, "digest") != 1 {
+		t.Fatalf("expected 1 probe alert, got %+v", *sent)
+	}
+	joined := ""
+	for _, f := range (*sent)[0].Fields {
+		joined += f[0] + ":" + f[1] + "\n"
+	}
+	if !strings.Contains(joined, "时钟偏差") || !strings.Contains(joined, "-32207") {
+		t.Fatalf("expected clock skew detail in alert fields, got:\n%s", joined)
 	}
 }
 

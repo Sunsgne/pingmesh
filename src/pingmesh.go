@@ -147,13 +147,32 @@ func (s *scheduler) watchClock() {
 	defer ticker.Stop()
 	for now := range ticker.C {
 		nowWall := now.Round(0)
-		if clockSteppedBack(prevWall, nowWall, now.Sub(prevMono)) {
-			log.Printf("[clock] wall clock stepped backward by %s, restarting scheduler", prevWall.Sub(nowWall).Round(time.Second))
+		if stepped, delta := clockStepped(prevWall, nowWall, now.Sub(prevMono)); stepped {
+			dir := "backward"
+			abs := -delta
+			if delta > 0 {
+				dir = "forward"
+				abs = delta
+			}
+			log.Printf("[clock] wall clock stepped %s by %s, restarting scheduler", dir, abs.Round(time.Second))
 			s.restart()
 		}
 		prevWall = time.Now().Round(0)
 		prevMono = time.Now()
 	}
+}
+
+// clockStepped 报告墙上时间相对单调时钟是否发生大幅跳变：
+// 回拨超过 2 秒（防止 cron 卡死不触发）或前跳超过 30 秒（防止 VM 校时异常触发数小时积压任务风暴）。
+func clockStepped(prevWall, nowWall time.Time, monoElapsed time.Duration) (bool, time.Duration) {
+	if monoElapsed <= 0 {
+		return false, 0
+	}
+	delta := nowWall.Sub(prevWall) - monoElapsed
+	if delta < -2*time.Second || delta > 30*time.Second {
+		return true, delta
+	}
+	return false, delta
 }
 
 // clockSteppedBack 报告墙上时间相对单调时钟是否往回跳了超过 2 秒。
