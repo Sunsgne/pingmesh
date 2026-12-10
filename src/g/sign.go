@@ -13,7 +13,10 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
+
+	"github.com/cihub/seelog"
 )
 
 // 节点间 API 安全:
@@ -23,9 +26,21 @@ import (
 
 const signWindow = 300 // 秒
 
+// SignStatus 细分节点间签名校验结果，用于在已验证 HMAC 真伪的前提下准确识别时钟偏差。
+type SignStatus int
+
+const (
+	SignOK SignStatus = iota
+	SignMissing
+	SignBadHMAC
+	SignClockSkew
+	SignReplay
+)
+
 var (
-	nonceMu   sync.Mutex
-	nonceSeen = map[string]int64{} // nonce -> 过期时间(unix)
+	nonceMu         sync.Mutex
+	nonceSeen       = map[string]int64{} // nonce -> 过期时间(unix)
+	lastSkewLogUnix int64
 )
 
 func clusterKey(token string) []byte {
@@ -78,35 +93,55 @@ func SignFormFields(path, token string) map[string]string {
 	}
 }
 
-// VerifySignNoConsume 仅校验时间窗口与 HMAC 真伪, 不消费 nonce(不含防重放)。
-// 用于“响应是否加密”这类无副作用的真伪判别, 避免与 AuthAgent 的 VerifySign 二次消费同一 nonce。
-func VerifySignNoConsume(path, ts, nonce, sign string) bool {
+// VerifySignDetailNoConsume 先校验 HMAC 真伪，再检查时间窗口（不消费 nonce）。
+// 安全约束：必须先通过 HMAC 校验才返回 SignClockSkew，确保未认证调用方无法探测或触发时钟告警。
+// 返回的 skewSec = peer_ts - local_ts（仅在 SignClockSkew 时非零）。
+func VerifySignDetailNoConsume(path, ts, nonce, sign string) (SignStatus, int64) {
 	if ts == "" || nonce == "" || sign == "" {
-		return false
+		return SignMissing, 0
 	}
 	tsv, err := strconv.ParseInt(ts, 10, 64)
 	if err != nil {
-		return false
-	}
-	now := time.Now().Unix()
-	if tsv < now-signWindow || tsv > now+signWindow {
-		return false
+		return SignMissing, 0
 	}
 	expect := signOf(GetPassword(), path, ts, nonce)
-	return hmac.Equal([]byte(expect), []byte(strings.ToLower(sign)))
+	if !hmac.Equal([]byte(expect), []byte(strings.ToLower(sign))) {
+		return SignBadHMAC, 0
+	}
+	now := time.Now().Unix()
+	diff := tsv - now
+	if diff < -signWindow || diff > signWindow {
+		return SignClockSkew, diff
+	}
+	return SignOK, 0
 }
 
-// VerifySign 校验请求签名(query 或 form 中的 ts/nonce/sign), 含 nonce 防重放(单次消费)。
-func VerifySign(path, ts, nonce, sign string) bool {
-	if !VerifySignNoConsume(path, ts, nonce, sign) {
-		return false
+// VerifySignNoConsume 仅校验时间窗口与 HMAC 真伪, 不消费 nonce(不含防重放)。
+// 用于“响应是否加密”这类无副作用的真伪判别, 避免与 AuthAgent 的 VerifySign 二次消费同一 nonce。
+func VerifySignNoConsume(path, ts, nonce, sign string) bool {
+	st, _ := VerifySignDetailNoConsume(path, ts, nonce, sign)
+	return st == SignOK
+}
+
+// VerifySignDetail 校验请求签名(含 nonce 防重放)，返回细分状态与时钟偏差秒数。
+func VerifySignDetail(path, ts, nonce, sign string) (SignStatus, int64) {
+	st, diff := VerifySignDetailNoConsume(path, ts, nonce, sign)
+	if st != SignOK {
+		if st == SignClockSkew {
+			now := time.Now().Unix()
+			prev := atomic.LoadInt64(&lastSkewLogUnix)
+			if now-prev >= 30 && atomic.CompareAndSwapInt64(&lastSkewLogUnix, prev, now) {
+				seelog.Warnf("[sign] clock skew rejected on %s: peer_ts=%s local_ts=%d diff=%+ds (window=±%ds)", path, ts, now, diff, signWindow)
+			}
+		}
+		return st, diff
 	}
 	now := time.Now().Unix()
 	// nonce 防重放
 	nonceMu.Lock()
 	defer nonceMu.Unlock()
 	if exp, ok := nonceSeen[nonce]; ok && exp > now {
-		return false
+		return SignReplay, 0
 	}
 	// 定期清理过期 nonce(低阈值清理, 避免内存持续缓增)
 	if len(nonceSeen) > 2000 {
@@ -117,7 +152,13 @@ func VerifySign(path, ts, nonce, sign string) bool {
 		}
 	}
 	nonceSeen[nonce] = now + signWindow*2
-	return true
+	return SignOK, 0
+}
+
+// VerifySign 校验请求签名(query 或 form 中的 ts/nonce/sign), 含 nonce 防重放(单次消费)。
+func VerifySign(path, ts, nonce, sign string) bool {
+	st, _ := VerifySignDetail(path, ts, nonce, sign)
+	return st == SignOK
 }
 
 // PruneExpiredNonces 后台定时清理已过期的防重放 nonce

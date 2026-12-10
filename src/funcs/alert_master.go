@@ -2,8 +2,13 @@ package funcs
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
 	"io"
+	"net"
+	"net/http"
 	"strconv"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"time"
@@ -81,43 +86,77 @@ func LocalAlertHealth() AlertHealthSnapshot {
 	return out
 }
 
-func fetchAlertHealth(endpoint string, timeout time.Duration) (AlertHealthSnapshot, bool) {
+func probeHTTPErrorReason(resp *http.Response, err error) string {
+	if err != nil {
+		var ne net.Error
+		if errors.As(err, &ne) && ne.Timeout() {
+			return "HTTP 采集超时（网络抖动或节点响应阻塞）"
+		}
+		msg := err.Error()
+		if strings.Contains(msg, "connection refused") {
+			return "HTTP 端口拒绝连接（探针进程可能已停止）"
+		}
+		return "网络不可达（" + msg + "）"
+	}
+	if resp == nil {
+		return "无响应"
+	}
+	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
+		if resp.Header.Get("X-PingMesh-Auth-Reason") == "clock_skew" {
+			skew := resp.Header.Get("X-PingMesh-Clock-Skew")
+			if skew != "" {
+				return fmt.Sprintf("对端时钟偏差 %ss 导致签名校验失败（请检查 NTP/VMware 校时）", skew)
+			}
+			return "对端时钟偏差超出 ±300s 导致签名校验失败（请检查 NTP/VMware 校时）"
+		}
+		return fmt.Sprintf("HTTP %d 鉴权/验签失败（请检查集群密钥或对端系统时钟）", resp.StatusCode)
+	}
+	return fmt.Sprintf("HTTP %d 响应异常", resp.StatusCode)
+}
+
+func fetchAlertHealth(endpoint string, timeout time.Duration) (AlertHealthSnapshot, bool, string) {
 	snap := AlertHealthSnapshot{Links: map[string]AlertLinkHealth{}}
 	client := g.NewHTTPClient(timeout)
 	pwd := g.GetPassword()
-	// 优先新接口; 旧 Agent 回退到 topology.json
+	// 优先新接口; 仅在旧 Agent 返回 404 时回退到 topology.json
 	url := "http://" + endpoint + "/api/alerthealth.json"
 	resp, err := client.Get(g.SignURL(url, pwd))
 	if err != nil {
 		// 网络不通时直接判不可达; 再试 topology.json 只会把一次巡检的耗时翻倍
-		return snap, false
+		return snap, false, probeHTTPErrorReason(nil, err)
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
-	if resp.StatusCode == 200 && json.Unmarshal(body, &snap) == nil {
-		if snap.Links == nil {
-			snap.Links = map[string]AlertLinkHealth{}
+	if resp.StatusCode == 200 {
+		if json.Unmarshal(body, &snap) == nil {
+			if snap.Links == nil {
+				snap.Links = map[string]AlertLinkHealth{}
+			}
+			return snap, true, ""
 		}
-		return snap, true
+		return snap, false, "快照 JSON 解析失败"
+	}
+	if resp.StatusCode != http.StatusNotFound {
+		return snap, false, probeHTTPErrorReason(resp, nil)
 	}
 	url = "http://" + endpoint + "/api/topology.json"
 	resp2, err := client.Get(g.SignURL(url, pwd))
 	if err != nil {
-		return snap, false
+		return snap, false, probeHTTPErrorReason(nil, err)
 	}
 	defer resp2.Body.Close()
 	body, _ = io.ReadAll(io.LimitReader(resp2.Body, 1<<20))
 	if resp2.StatusCode != 200 {
-		return snap, false
+		return snap, false, probeHTTPErrorReason(resp2, nil)
 	}
 	raw := map[string]string{}
 	if err := json.Unmarshal(body, &raw); err != nil {
-		return snap, false
+		return snap, false, "旧版拓扑快照 JSON 解析失败"
 	}
 	for addr, st := range raw {
 		snap.Links[addr] = AlertLinkHealth{OK: st == "true", Name: addr}
 	}
-	return snap, true
+	return snap, true, ""
 }
 
 func nodeHTTPEndpoint(addr string) string {
@@ -275,8 +314,9 @@ func masterTransition(seen, wasHealthy, nowHealthy bool) (alert, recovery bool) 
 var sweepRunning int32
 
 type sweepResult struct {
-	snap AlertHealthSnapshot
-	ok   bool
+	snap   AlertHealthSnapshot
+	ok     bool
+	reason string
 }
 
 var (
@@ -325,7 +365,7 @@ func MasterAlertSweep() {
 		}
 		if addr == selfAddr {
 			resMu.Lock()
-			results[addr] = sweepResult{LocalAlertHealth(), true}
+			results[addr] = sweepResult{snap: LocalAlertHealth(), ok: true}
 			resMu.Unlock()
 			continue
 		}
@@ -339,9 +379,9 @@ func MasterAlertSweep() {
 					seelog.Error("[func:MasterAlertSweep] fetch panic ", addr, " ", r)
 				}
 			}()
-			snap, ok := fetchAlertHealth(nodeHTTPEndpoint(addr), 4*time.Second)
+			snap, ok, reason := fetchAlertHealth(nodeHTTPEndpoint(addr), 4*time.Second)
 			resMu.Lock()
-			results[addr] = sweepResult{snap, ok}
+			results[addr] = sweepResult{snap: snap, ok: ok, reason: reason}
 			resMu.Unlock()
 		}(addr)
 	}
@@ -386,14 +426,14 @@ func MasterAlertSweep() {
 		pkey := probeKeyPrefix + addr
 		if !ok {
 			unreachNames = append(unreachNames, endLabel(addr, member.Name))
-			seelog.Info("[func:MasterAlertSweep] probe unreachable ", member.Name, " (", addr, ")")
+			seelog.Info("[func:MasterAlertSweep] probe unreachable ", member.Name, " (", addr, "): ", res.reason)
 			probeUpSince[addr] = time.Time{}
 			probeDownStreak[addr]++
 			// 曾见过在线且连续不可达满 3 轮，且未被全局屏蔽，才发探针离线告警
 			if probeSeenOnline[addr] && probeDownStreak[addr] >= probeDownThreshold && !probeAlerted[addr] && eventOf(pkey) == "" {
 				if !IsGlobalMuted("", addr) {
 					probeAlerted[addr] = true
-					delta.newProbeBad = append(delta.newProbeBad, probeDownNotice{Addr: addr, Name: member.Name})
+					delta.newProbeBad = append(delta.newProbeBad, probeDownNotice{Addr: addr, Name: member.Name, Reason: res.reason})
 				}
 			}
 			continue

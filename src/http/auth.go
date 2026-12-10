@@ -4,6 +4,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"net/http"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -288,6 +289,19 @@ func deny(w http.ResponseWriter) {
 	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
 	w.WriteHeader(http.StatusUnauthorized)
 	w.Write([]byte(`{"status":"false","info":"未登录或无权限"}`))
+}
+
+// denyFor 在返回 401 前检查是否属于“已通过 HMAC 验签但时钟超窗”，
+// 仅对持有正确集群密钥的节点透出诊断头，未认证请求仍返回普通 401。
+func denyFor(w http.ResponseWriter, r *http.Request) {
+	if r != nil {
+		r.ParseForm()
+		if st, diff := g.VerifySignDetailNoConsume(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")); st == g.SignClockSkew {
+			w.Header().Set("X-PingMesh-Auth-Reason", "clock_skew")
+			w.Header().Set("X-PingMesh-Clock-Skew", strconv.FormatInt(diff, 10))
+		}
+	}
+	deny(w)
 }
 
 func configAuthRoutes() {

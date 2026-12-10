@@ -50,7 +50,7 @@ func configClusterRoutes() {
 	http.HandleFunc("/api/cluster/vote.json", func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
-			deny(w)
+			denyFor(w, r)
 			return
 		}
 		var req g.VoteRequest
@@ -65,7 +65,7 @@ func configClusterRoutes() {
 	http.HandleFunc("/api/cluster/heartbeat.json", func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
-			deny(w)
+			denyFor(w, r)
 			return
 		}
 		var req g.HeartbeatRequest
@@ -80,7 +80,7 @@ func configClusterRoutes() {
 	http.HandleFunc("/api/cluster/sync-now.json", func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) && !AuthAdmin(r) {
-			deny(w)
+			denyFor(w, r)
 			return
 		}
 		funcs.TriggerSyncNow()
@@ -91,7 +91,7 @@ func configClusterRoutes() {
 	http.HandleFunc("/api/cluster/alertstate.json", func(w http.ResponseWriter, r *http.Request) {
 		r.ParseForm()
 		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
-			deny(w)
+			denyFor(w, r)
 			return
 		}
 		payload, err := json.Marshal(funcs.ExportAlertState())
