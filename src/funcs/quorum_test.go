@@ -40,6 +40,12 @@ func setupQuorumTestConfig(t *testing.T, selfAddr string, peers []string) func()
 	}
 }
 
+func writeSigned(w http.ResponseWriter, r *http.Request, v interface{}) {
+	out, _ := json.Marshal(v)
+	w.Header().Set(g.BodySignHeader, g.SignResponseBody(r.URL.Path, r.FormValue("nonce"), out))
+	_, _ = w.Write(out)
+}
+
 func TestQuorumElectionAndPartitionStepDown(t *testing.T) {
 	var partitioned int32
 	mkPeer := func() *httptest.Server {
@@ -53,11 +59,11 @@ func TestQuorumElectionAndPartitionStepDown(t *testing.T) {
 			case "/api/cluster/vote.json":
 				var req g.VoteRequest
 				_ = json.NewDecoder(r.Body).Decode(&req)
-				_ = json.NewEncoder(w).Encode(g.VoteResponse{Term: req.Term, Granted: true})
+				writeSigned(w, r, g.VoteResponse{Term: req.Term, Granted: true})
 			case "/api/cluster/heartbeat.json":
 				var req g.HeartbeatRequest
 				_ = json.NewDecoder(r.Body).Decode(&req)
-				_ = json.NewEncoder(w).Encode(g.HeartbeatResponse{Term: req.Term, OK: true})
+				writeSigned(w, r, g.HeartbeatResponse{Term: req.Term, OK: true})
 			default:
 				w.WriteHeader(http.StatusNotFound)
 			}
@@ -148,7 +154,6 @@ func TestQuorumRejectsTamperedOrUnsignedResponse(t *testing.T) {
 	ep := strings.TrimPrefix(peer.URL, "http://")
 	cleanup := setupQuorumTestConfig(t, "10.99.0.1", []string{ep})
 	defer cleanup()
-	defer signedPeers.Delete(ep)
 
 	for i, want := range []int{2, 1, 1} {
 		mode.Store(int32(i))
