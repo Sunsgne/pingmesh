@@ -35,35 +35,7 @@ function persistState(s) {
   } catch (e) { /* ignore */ }
 }
 
-function stopAlarm() {
-  if (window.__alertAudio) {
-    window.__alertAudio.pause();
-    window.__alertAudio = null;
-  }
-}
-
-function startAlarm(src) {
-  // 柔和双音提示, 降低音量避免刺耳
-  const a = new Audio(src);
-  a.loop = true; a.volume = 0.35;
-  const p = a.play();
-  if (p && p.catch) {
-    p.catch(() => {
-      // 浏览器自动播放策略: 等待首次交互后再播放
-      const resume = () => {
-        document.removeEventListener('click', resume);
-        document.removeEventListener('keydown', resume);
-        if (window.__alertAudio) window.__alertAudio.play().catch(() => {});
-      };
-      document.addEventListener('click', resume);
-      document.addEventListener('keydown', resume);
-    });
-  }
-  window.__alertAudio = a;
-}
-
 export default function Topology({ config: cfg }) {
-  const topoCfg = useMemo(() => cfg.Topology || {}, [cfg]);
   const tw = useTimeWindow('topo-time', 120);
   const model = useMemo(() => buildModel(cfg), [cfg]);
   const empty = model.count === 0;
@@ -71,9 +43,6 @@ export default function Topology({ config: cfg }) {
   const [status, setStatus] = useState({});
   const [linkMetrics, setLinkMetrics] = useState(null);
   const [topoDiag, setTopoDiag] = useState(null);
-  const [sound, setSound] = useState(true);
-  const soundRef = useRef(sound);
-  soundRef.current = sound;
   const [diag, setDiag] = useState(null);
 
   const { navigate } = useApp();
@@ -147,20 +116,6 @@ export default function Topology({ config: cfg }) {
   }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const st = useMemo(() => applyStatus(model, status), [model, status]);
-
-  useEffect(() => {
-    if (empty) return;
-    const list = Object.values(status);
-    const settled = list.length > 0 && list.every((x) => x.st !== 'pending');
-    if (!st.hasAlert && settled) stopAlarm();
-    if (st.hasAlert && soundRef.current && !window.__alertAudio) startAlarm(topoCfg.Tsound || '/alert-soft.wav');
-  }, [st.hasAlert, status]); // eslint-disable-line react-hooks/exhaustive-deps
-  useEffect(() => stopAlarm, []);
-
-  const onSound = (e) => {
-    setSound(e.target.checked);
-    if (!e.target.checked) stopAlarm();
-  };
 
   const narrow = useMediaQuery('(max-width:900px)');
   const rootRef = useRef(null);
@@ -288,7 +243,6 @@ export default function Topology({ config: cfg }) {
             {model.groupNames.map((g) => <option key={g} value={g}>{g}</option>)}
           </select>
           <label className="flex cursor-pointer items-center justify-between">只看异常<input type="checkbox" className="size-4 accent-primary" checked={state.badOnly} onChange={(e) => update({ badOnly: e.target.checked })} /></label>
-          <label className="flex cursor-pointer items-center justify-between">声音报警<input type="checkbox" className="size-4 accent-primary" checked={sound} onChange={onSound} /></label>
           <div className="-mx-4 max-h-52 overflow-y-auto border-y border-line py-1">
             {sources.map((a) => {
               const x = (status[a] || {}).st;

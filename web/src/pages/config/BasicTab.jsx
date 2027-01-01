@@ -57,7 +57,7 @@ export default function BasicTab({ form, setF, toast }) {
       {num('toollimit', '检测工具限频 (秒)', { min: 0 }, '同一来源两次检测的最小间隔，0 表示不限制')}
       {num('tline', '拓扑连线粗细', { min: 1 })}
       {num('tsymbolsize', '拓扑节点大小', { min: 10 })}
-      <Field label="报警提示音地址"><Input value={form.tsound} onChange={(v) => setF('tsound', v)} /></Field>
+      <Field label="报警提示音地址" hint="默认使用内置提示音；换成其他音频文件时填写本站地址。开关和音量在页面右上角"><Input value={form.tsound} onChange={(v) => setF('tsound', v)} /></Field>
       <Field label="访问 IP 白名单" hint="逗号分隔。白名单中的 IP 无需登录即可访问（兼容旧版）">
         <Input isMono value={form.authiplist} onChange={(v) => setF('authiplist', v)} placeholder="为空则只允许登录用户访问" />
       </Field>
