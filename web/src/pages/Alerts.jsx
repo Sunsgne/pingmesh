@@ -163,9 +163,8 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
         if (res && res.status === 'true') {
           const on = !!res.enabled;
           setAlertMasterOn(on);
-          if (updateConfig) {
-            updateConfig({ ...cfg, Base: { ...(cfg.Base || {}), Alertenabled: on ? 1 : -1 } });
-          }
+          // 切换会推进配置版本号, 重新拉取, 否则之后在系统配置里保存会被当成过期修改
+          if (updateConfig) updateConfig();
           toast(res.info || (on ? '告警总开关已开启' : '告警总开关已关闭'), 'ok');
         } else {
           toast((res && res.info) || '切换失败', 'err');

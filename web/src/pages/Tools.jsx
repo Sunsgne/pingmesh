@@ -226,7 +226,7 @@ export default function Tools({ config: cfg }) {
         else setRow(k, { state: 'ok', res });
       } catch (e) {
         if (seq !== runSeq.current || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
-        const msg = e && e.name === 'AbortError' ? 'timeout' : (e && e.body) || (e && e.message) || '';
+        const msg = e && (e.name === 'AbortError' || e.name === 'TimeoutError') ? 'timeout' : (e && e.body) || (e && e.message) || '';
         setRow(k, { state: 'fail', msg });
       }
     }, { signal: ctrl.signal });

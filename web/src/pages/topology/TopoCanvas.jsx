@@ -245,9 +245,11 @@ export default function TopoCanvas({
     if (e.isGroup || !onClickEdge) return;
     // 若某方向告警优先诊断告警方向, 否则优先按聚焦节点方向
     let from = e.a; let to = e.b; let fromName = e.aName; let toName = e.bName;
-    if (e.ba && e.ba.bad && !(e.ab && e.ab.bad)) {
+    const abBad = !!(e.ab && e.ab.bad);
+    const baBad = !!(e.ba && e.ba.bad);
+    if (baBad && !abBad) {
       from = e.b; to = e.a; fromName = e.bName; toName = e.aName;
-    } else if (activeId === e.b && e.ba) {
+    } else if (activeId === e.b && e.ba && abBad === baBad) {
       from = e.b; to = e.a; fromName = e.bName; toName = e.aName;
     }
     onClickEdge({ from, to, fromName, toName });

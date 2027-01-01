@@ -271,11 +271,11 @@ export function probeSummary(t) {
 // 采样周期(秒): 与后端 g.ProbeCycleSec 保持一致, 每 10 秒入库 1 个采样点。
 export const PROBE_CYCLE_SEC = 10;
 
-// 窗口秒数 → 分钟(四舍五入, 仅用于展示/友好输入)
+// 窗口秒数 → 分钟; 不是整分钟时保留两位小数, 避免显示值与实际窗口对不上
 export const secToMin = (sec) => {
   const s = parseInt(sec, 10);
   if (!(s > 0)) return '';
-  return String(Math.round(s / 60));
+  return String(Math.round((s / 60) * 100) / 100);
 };
 // 分钟 → 秒(写回存储)
 export const minToSec = (min) => {

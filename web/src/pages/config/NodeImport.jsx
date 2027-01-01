@@ -92,7 +92,7 @@ export default function NodeImport({ openSeq, cfg, onChanged, toast }) {
       <TextArea rows={10} value={text} onChange={setText} placeholder={PH} />
       <Box sx={{ mt: 2 }}>
         <Box sx={{ ...flexRow, mb: 1 }}>
-          <Box component="label" sx={{ ...labelSx, m: 0 }}>导入后由哪些探测节点监测（默认阈值 200ms/30%）</Box>
+          <Box component="label" sx={{ ...labelSx, m: 0 }}>导入后由哪些探测节点监测（默认阈值：延迟 200ms、较基线 +80%、丢包 30%）</Box>
           <Spacer />
           <Btn sm onClick={() => setWatchers(watchers.map((w) => ({ ...w, on: true })))}>全选</Btn>
           <Btn sm onClick={() => setWatchers(watchers.map((w) => ({ ...w, on: false })))}>清空</Btn>
