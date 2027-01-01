@@ -1,24 +1,27 @@
-# PingMesh 新界面设计稿
+# PingMesh 新界面设计稿（浅色）
 
 仅供看图，不合并、不影响生产。节点名是真实的，延迟、丢包和事件都是示例数据。
 
-## 1. 概览
-![概览](1-overview.png)
+## 1. 概览：列表
+![概览列表](1-overview-list.png)
 
-## 2. Pingmesh 矩阵 + 链路详情
-![矩阵](2-matrix.png)
+## 2. 概览：曲线卡片
+![概览卡片](2-overview-cards.png)
 
-## 3. 网络拓扑
-![拓扑](3-topology.png)
+## 3. 概览：点开看大图
+![曲线详情](3-overview-chart.png)
 
-## 4. ⌘K 命令面板
-![命令面板](4-command.png)
+## 4. Pingmesh 矩阵
+![矩阵](4-matrix.png)
 
-## 5. 报警记录与集群（暗黑）
-![报警](5-alerts-dark.png)
+## 5. 网络拓扑
+![拓扑](5-topology.png)
 
-## 6. 概览（暗黑）
-![概览暗黑](6-overview-dark.png)
+## 6. ⌘K 命令面板
+![命令面板](6-command.png)
 
-## 7. 手机端
-<img src="7-mobile.png" width="390" alt="手机端">
+## 7. 报警记录与集群
+![报警](7-alerts.png)
+
+## 8. 手机端
+<img src="8-mobile.png" width="390" alt="手机端">
