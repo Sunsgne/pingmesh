@@ -7,6 +7,7 @@ import CloseIcon from '@mui/icons-material/Close';
 import { ChevronsUpDown, KeyRound, LogOut, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, Search } from 'lucide-react';
 import { NAV_ICONS } from './icons';
 import { useToast } from './Feedback';
+import AlarmButton from './AlarmButton';
 import CommandPalette from './CommandPalette';
 import ZenlenetMark from './ZenlenetMark';
 import { Button as UiButton } from './shadcn/button';
@@ -252,6 +253,7 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
                 </button>
               )}
               <div ref={setSlot} className="ml-auto flex min-w-0 items-center justify-end gap-2" />
+              <AlarmButton config={config} />
               {compact && <UiButton variant="ghost" size="icon" className="size-9" onClick={() => setCmdOpen(true)} aria-label="搜索或跳转"><Search /></UiButton>}
               {compact && <UiButton variant="ghost" size="icon" className="size-9" onClick={() => setNavOpen(true)} aria-label="菜单"><MenuIcon /></UiButton>}
             </div>
