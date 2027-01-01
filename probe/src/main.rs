@@ -228,12 +228,13 @@ fn parse_reply(buf: &[u8], want_id: u16, n: usize, count: usize) -> Option<(usiz
     Some((ti, pi, tx_ns))
 }
 
-fn run(job: &Job) -> Output {
+/// 打不开 raw socket 时返回 None: 进程以非零码退出, 由 Go 侧回退到内置探测器, 不会误记成全网丢包
+fn run(job: &Job) -> Option<Output> {
     let n = job.targets.len();
     let count = job.count;
     let mut rtts = vec![vec![-1.0f64; count]; n];
     if n == 0 || count == 0 {
-        return Output { rtts };
+        return Some(Output { rtts });
     }
 
     let addrs: Vec<Option<libc::sockaddr_in>> = job
@@ -242,11 +243,10 @@ fn run(job: &Job) -> Output {
         .map(|t| t.parse::<Ipv4Addr>().ok().map(sockaddr_for))
         .collect();
 
-    let sock = match Socket::open() {
-        Ok(s) => s,
-        Err(_) => return Output { rtts }, // 打不开 raw socket: 交回 Go 侧(全 -1 会被判为失败回退)
-    };
-    let id: u16 = ((unsafe { libc::getpid() } as u16) & 0x7fff) | 0x1;
+    let sock = Socket::open().ok()?;
+    // 用完整的低 16 位: 相邻 pid 也不会撞号。再配合发送时刻校验, 前后两轮重叠时互不串包
+    let id: u16 = unsafe { libc::getpid() } as u16;
+    let round_start_ns = now_ns(libc::CLOCK_REALTIME);
     let timeout_ns = job.timeout_ms * 1_000_000;
     let slot_ns = job.slot_us * 1_000;
     let size = job.size;
@@ -256,7 +256,7 @@ fn run(job: &Job) -> Output {
     let mut drain = |rtts: &mut Vec<Vec<f64>>, recvd: &mut usize| {
         while let Some((len, rx_ns)) = sock.recv_stamped(&mut rbuf) {
             if let Some((ti, pi, tx_ns)) = parse_reply(&rbuf[..len], id, n, count) {
-                if rx_ns >= tx_ns {
+                if tx_ns >= round_start_ns && rx_ns >= tx_ns {
                     let ms = (rx_ns - tx_ns) as f64 / 1_000_000.0;
                     if ms * 1_000_000.0 <= timeout_ns as f64 && rtts[ti][pi] < 0.0 {
                         rtts[ti][pi] = ms;
@@ -311,7 +311,7 @@ fn run(job: &Job) -> Output {
     }
     drain(&mut rtts, &mut received);
 
-    Output { rtts }
+    Some(Output { rtts })
 }
 
 fn main() {
@@ -323,7 +323,10 @@ fn main() {
         Ok(j) => j,
         Err(_) => std::process::exit(2),
     };
-    let out = run(&job);
+    let out = match run(&job) {
+        Some(o) => o,
+        None => std::process::exit(3),
+    };
     let body = match serde_json::to_string(&out) {
         Ok(b) => b,
         Err(_) => std::process::exit(2),
@@ -436,7 +439,7 @@ mod tests {
             size: 56,
             targets: vec!["127.0.0.1".into()],
         };
-        let out = run(&job);
+        let out = run(&job).expect("raw socket");
         assert_eq!(out.rtts.len(), 1);
         assert!(out.rtts[0].is_empty());
 
@@ -447,7 +450,7 @@ mod tests {
             size: 56,
             targets: vec![],
         };
-        assert!(run(&empty).rtts.is_empty());
+        assert!(run(&empty).expect("raw socket").rtts.is_empty());
     }
 }
 
