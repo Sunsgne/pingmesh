@@ -38,13 +38,12 @@ function enqueueCardFetch(url, signal) {
   });
 }
 
-/** 迷你曲线卡片(概览/反向 Ping 共用), 对应旧版 .ping-card */
-export function PingCard({ title, target, apiurl, range, onOpen }) {
+/** 单条链路的历史序列, 走上面的并发池 */
+export function usePingSeries(apiurl, range) {
   const [data, setData] = useState(null);
   const [failed, setFailed] = useState(false);
-  const [asn, setAsn] = useState(null);
-
   useEffect(() => {
+    if (!apiurl) return undefined;
     const ctrl = new AbortController();
     let alive = true;
     setFailed(false);
@@ -56,6 +55,13 @@ export function PingCard({ title, target, apiurl, range, onOpen }) {
       });
     return () => { alive = false; ctrl.abort(); };
   }, [apiurl, range.start, range.end]);
+  return { data, failed };
+}
+
+/** 迷你曲线卡片(概览/反向 Ping 共用), 对应旧版 .ping-card */
+export function PingCard({ title, target, apiurl, range, onOpen }) {
+  const { data, failed } = usePingSeries(apiurl, range);
+  const [asn, setAsn] = useState(null);
 
   useEffect(() => {
     let alive = true;

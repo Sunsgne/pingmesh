@@ -3,7 +3,7 @@ import {
   Autocomplete, Box, Button, Checkbox, FormControlLabel, MenuItem, Select, Stack, Switch, TextField,
 } from '@mui/material';
 import { Badge, EmptyState, Mono, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
-import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
+import { TopbarTime, useTimeWindow } from '../components/TimeFilter';
 import { getJSON, proxyTopologyUrl, rangeQueryString, runPool } from '../api';
 import { useApp } from '../boot';
 import { palette } from '../theme';
@@ -179,8 +179,10 @@ export default function Topology({ config: cfg }) {
   const staleBanner = !empty && failCount > 0;
 
   return (
-    <Box sx={{ display: 'grid', gridTemplateColumns: '1fr 280px', gap: 2, alignItems: 'start', [NARROW]: { gridTemplateColumns: '1fr' } }}>
-      <Panel title="全球骨干拓扑" sub="悬停或点击节点聚焦 17 条直连与实时延迟 · 点击任意连线查看告警诊断 · 支持滚轮缩放与拖拽" sx={{ minWidth: 0 }}>
+    <>
+    <TopbarTime tw={tw} />
+    <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 280px', gap: 2, alignItems: 'start', [NARROW]: { gridTemplateColumns: '1fr' } }}>
+      <Panel title="骨干拓扑" sub="点节点看它的直连线路和延迟，点连线看诊断" sx={{ minWidth: 0 }}>
         {staleBanner && (
           <Box sx={{
             mb: 1.5, px: 1.5, py: 1, borderRadius: 1.5, bgcolor: '#fffbeb', border: '1px solid #fde68a',
@@ -196,7 +198,6 @@ export default function Topology({ config: cfg }) {
           </Box>
         )}
         <ToolbarBox>
-          <TimeToolbar tw={tw} inline sx={{ flex: '1 1 auto', minWidth: 0 }} />
           <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ minWidth: 0 }}>
             <ToolbarLabel>视图</ToolbarLabel>
             {model.groupNames.length >= 2 && (
@@ -239,7 +240,7 @@ export default function Topology({ config: cfg }) {
         <Box sx={{ position: 'relative' }}>
           {empty ? (
             <Box sx={chartBoxSx}>
-              <EmptyState icon="🔗" sx={{ pt: '200px', fontSize: 14 }}>
+              <EmptyState sx={{ pt: '200px', fontSize: 14 }}>
                 尚无拓扑数据：请到「系统配置 → 节点管理」添加节点并配置监测关系，或检查本节点配置是否完整（系统配置 → 高级 JSON）
               </EmptyState>
             </Box>
@@ -311,7 +312,7 @@ export default function Topology({ config: cfg }) {
                 const focused = state.qAddr === addr;
                 return (
                   <tr key={addr} onClick={() => update({ view: 'all', qAddr: focused ? '' : addr })}
-                    style={focused ? { background: '#eef2ff' } : undefined}>
+                    style={focused ? { background: '#f1f3f5' } : undefined}>
                     <td>
                       <Box component="span" sx={{ fontWeight: focused ? 700 : 500, color: focused ? palette.primary : 'inherit' }}>
                         {model.nodes[addr].name}
@@ -337,5 +338,6 @@ export default function Topology({ config: cfg }) {
 
       <DiagDialog diag={diag} range={tw.range} selfAddr={cfg.Addr} port={cfg.Port} onClose={() => setDiag(null)} />
     </Box>
+    </>
   );
 }

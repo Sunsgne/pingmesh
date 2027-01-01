@@ -3,11 +3,9 @@ import { Box, IconButton, Tooltip, Typography } from '@mui/material';
 import AddIcon from '@mui/icons-material/Add';
 import RemoveIcon from '@mui/icons-material/Remove';
 import RestartAltIcon from '@mui/icons-material/RestartAlt';
-import DarkModeOutlinedIcon from '@mui/icons-material/DarkModeOutlined';
-import LightModeOutlinedIcon from '@mui/icons-material/LightModeOutlined';
 import FullscreenIcon from '@mui/icons-material/Fullscreen';
 import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
-import { asnCached, asnLookup, asnShort, loadPref, savePref } from '../../api';
+import { asnCached, asnLookup, asnShort } from '../../api';
 import { mono } from '../../theme';
 import { groupOf } from './graph';
 
@@ -20,34 +18,34 @@ const RING_R = 228;
 
 // 按节点名称 IATA/城市前缀自动归类区域(未显式分组时也能自然聚类成地理扇区)
 const REGIONS = [
-  { id: 'cn', label: '中国大陆', light: '#0284c7', dark: '#38bdf8', re: /^(PEK|PVG|SHA|CAN|SZX|CTU|HGH|NKG|WUH|XIY|BJS|CSX|DLC|TSN)/i },
-  { id: 'hktw', label: '港澳台', light: '#6366f1', dark: '#a78bfa', re: /^(HKG|TPE|MFM|KHH)/i },
-  { id: 'sea', label: '东南亚', light: '#059669', dark: '#34d399', re: /^(SIN|SGP|KUL|BKK|SGN|CGK|MNL|HAN)/i },
-  { id: 'nea', label: '日韩', light: '#db2777', dark: '#f472b6', re: /^(TYO|NRT|HND|OSA|KIX|SEL|ICN|PUS)/i },
-  { id: 'global', label: '欧美海外', light: '#d97706', dark: '#fbbf24', re: /^(LAX|SJC|SEA|NYC|EWR|IAD|DFW|ORD|MIA|FRA|LON|LHR|AMS|PAR|CDG|SYD|YYZ)/i },
+  { id: 'cn', label: '中国大陆', color: '#0b84c6', re: /^(PEK|PVG|SHA|CAN|SZX|CTU|HGH|NKG|WUH|XIY|BJS|CSX|DLC|TSN)/i },
+  { id: 'hktw', label: '港澳台', color: '#5b5bd6', re: /^(HKG|TPE|MFM|KHH)/i },
+  { id: 'sea', label: '东南亚', color: '#0d9f6e', re: /^(SIN|SGP|KUL|BKK|SGN|CGK|MNL|HAN)/i },
+  { id: 'nea', label: '日韩', color: '#c2388a', re: /^(TYO|NRT|HND|OSA|KIX|SEL|ICN|PUS)/i },
+  { id: 'global', label: '欧美海外', color: '#d9822b', re: /^(LAX|SJC|SEA|NYC|EWR|IAD|DFW|ORD|MIA|FRA|LON|LHR|AMS|PAR|CDG|SYD|YYZ)/i },
 ];
-const FALLBACK_REGION = { id: 'other', label: '其他节点', light: '#4f46e5', dark: '#818cf8' };
+const FALLBACK_REGION = { id: 'other', label: '其他节点', color: '#5b5bd6' };
 
-function regionOf(node, dark) {
+function regionOf(node) {
   const name = (node && node.name) || '';
   for (let i = 0; i < REGIONS.length; i++) {
     if (REGIONS[i].re.test(name)) {
       const r = REGIONS[i];
-      return { id: r.id, label: r.label, color: dark ? r.dark : r.light };
+      return { id: r.id, label: r.label, color: r.color };
     }
   }
-  return { id: FALLBACK_REGION.id, label: FALLBACK_REGION.label, color: dark ? FALLBACK_REGION.dark : FALLBACK_REGION.light };
+  return FALLBACK_REGION;
 }
 
 // 延迟色阶(深浅画布分别校色, 浅色下采用高对比宝石色系确保白底清晰锐利)
-function latencyColor(ms, bad, pending, dark) {
-  if (bad) return dark ? '#fb7185' : '#e11d48';
-  if (pending) return dark ? '#475569' : '#cbd5e1';
-  if (ms == null || !(ms > 0)) return dark ? '#2dd4bf' : '#059669';
-  if (ms < 30) return dark ? '#34d399' : '#059669';   // 同城/近距离 <30ms
-  if (ms < 80) return dark ? '#38bdf8' : '#0284c7';   // 国内/亚洲短途 30-80ms
-  if (ms < 150) return dark ? '#818cf8' : '#4f46e5';  // 亚洲长途/跨洋 80-150ms
-  return dark ? '#fbbf24' : '#d97706';                // 跨洲远程 ≥150ms
+function latencyColor(ms, bad, pending) {
+  if (bad) return '#d1293d';
+  if (pending) return '#cbd5e1';
+  if (ms == null || !(ms > 0)) return '#00873a';
+  if (ms < 30) return '#00873a';   // 同城/近距离 <30ms
+  if (ms < 80) return '#0b84c6';   // 国内/亚洲短途 30-80ms
+  if (ms < 150) return '#5b5bd6';  // 亚洲长途/跨洋 80-150ms
+  return '#d9822b';                // 跨洲远程 ≥150ms
 }
 
 function fmtDelay(ms) {
@@ -91,8 +89,6 @@ export default function TopoCanvas({
   model, st, state, metrics, onSelectNode, onClickEdge, onDrillGroup,
 }) {
   const wrapRef = useRef(null);
-  // 默认浅色画布与平台整体视觉统一; 保留右上角按钮随时切深色大屏模式
-  const [dark, setDark] = useState(() => loadPref('sp-topo-theme', 'light') === 'dark');
   const [hoverNode, setHoverNode] = useState('');
   const [hoverEdge, setHoverEdge] = useState(null);
   const [mousePos, setMousePos] = useState({ x: 0, y: 0 });
@@ -102,8 +98,6 @@ export default function TopoCanvas({
   const [isFs, setIsFs] = useState(false);
   const dragStart = useRef(null);
   const [, setAsnTick] = useState(0);
-
-  const toggleDark = () => setDark((d) => { savePref('sp-topo-theme', !d ? 'dark' : 'light'); return !d; });
 
   useEffect(() => {
     const onFs = () => setIsFs(document.fullscreenElement === wrapRef.current);
@@ -211,7 +205,7 @@ export default function TopoCanvas({
     // 按地理区域有序排列节点, 让同区域机房自然相邻
     const regOrder = { cn: 0, hktw: 1, sea: 2, nea: 3, global: 4, other: 5 };
     const visList = Object.keys(vis)
-      .map((addr) => ({ ...nodes[addr], ctx: vis[addr] === 2, region: regionOf(nodes[addr], dark) }))
+      .map((addr) => ({ ...nodes[addr], ctx: vis[addr] === 2, region: regionOf(nodes[addr]) }))
       .sort((a, b) => {
         const ra = regOrder[a.region.id] ?? 9;
         const rb = regOrder[b.region.id] ?? 9;
@@ -310,7 +304,7 @@ export default function TopoCanvas({
       totalDirLinks,
       avgRtt: rttN > 0 ? rttSum / rttN : null,
     };
-  }, [model, st, state, metrics, dark]);
+  }, [model, st, state, metrics]);
 
   // 聚焦节点 = 悬停优先, 其次是工具栏/右侧列表选中的 qAddr
   const activeId = hoverNode || (!layout.isGroupView ? state.qAddr : '');
@@ -334,44 +328,25 @@ export default function TopoCanvas({
     return { map, links: Object.keys(map).length, avg: cnt ? sum / cnt : null, badCnt };
   }, [activeId, layout]);
 
-  // 画布配色(默认浅色平台同源画布: 与 #f1f5f9 / #ffffff / #4f46e5 完美融合; 可选深色大屏模式)
-  const T = dark ? {
-    bg: 'radial-gradient(ellipse 85% 80% at 50% 48%, #131c33 0%, #0b1120 68%, #070b14 100%)',
-    dot: 'rgba(148,163,184,0.12)',
-    guide: 'rgba(148,163,184,0.10)',
-    orbit: 'rgba(148,163,184,0.13)',
-    label: '#e2e8f0',
-    labelDim: '#475569',
-    sub: '#94a3b8',
-    nodeCore: '#0f172a',
-    centerBg: 'rgba(11,17,32,0.88)',
-    centerStroke: 'rgba(148,163,184,0.18)',
-    centerShadow: 'none',
-    hudBg: 'rgba(15,23,42,0.78)',
-    hudBorder: 'rgba(148,163,184,0.16)',
-    hudShadow: 'none',
-    hudText: '#e2e8f0',
-    hudSub: '#94a3b8',
-    chordBase: '#38bdf8',
-    pillBg: 'rgba(15,23,42,0.92)',
-  } : {
-    bg: 'radial-gradient(ellipse 80% 78% at 50% 48%, #ffffff 0%, #f8faff 56%, #eef2ff 100%)',
-    dot: 'rgba(99,102,241,0.14)',
-    guide: 'rgba(99,102,241,0.11)',
-    orbit: 'rgba(99,102,241,0.16)',
+  // 画布配色, 与平台浅色主题一致
+  const T = {
+    bg: '#fbfbfc',
+    dot: 'rgba(20,24,31,0.09)',
+    guide: 'rgba(20,24,31,0.06)',
+    orbit: 'rgba(20,24,31,0.09)',
     label: '#0f172a',
     labelDim: '#cbd5e1',
     sub: '#64748b',
     nodeCore: '#ffffff',
     centerBg: 'rgba(255,255,255,0.95)',
-    centerStroke: 'rgba(99,102,241,0.22)',
-    centerShadow: 'drop-shadow(0 6px 18px rgba(79,70,229,0.10))',
+    centerStroke: '#e6e8eb',
+    centerShadow: 'drop-shadow(0 6px 18px rgba(20,24,31,0.07))',
     hudBg: 'rgba(255,255,255,0.92)',
-    hudBorder: '#e2e8f0',
+    hudBorder: '#e6e8eb',
     hudShadow: '0 2px 8px rgba(15,23,42,0.05)',
     hudText: '#0f172a',
     hudSub: '#64748b',
-    chordBase: '#6366f1',
+    chordBase: '#7d8795',
     pillBg: 'rgba(255,255,255,0.96)',
   };
 
@@ -433,8 +408,8 @@ export default function TopoCanvas({
 
   // 概览态基础透明度: 链路越多越轻盈如丝, 有告警时健康链路退居幕后
   const overviewOpacity = layout.badEdges > 0
-    ? (dark ? 0.06 : 0.07)
-    : (layout.edges.length > 100 ? (dark ? 0.14 : 0.13) : (dark ? 0.28 : 0.26));
+    ? 0.07
+    : (layout.edges.length > 100 ? 0.13 : 0.26);
 
   return (
     <Box
@@ -448,7 +423,7 @@ export default function TopoCanvas({
         position: 'relative', width: '100%', height: '100%', overflow: 'hidden',
         borderRadius: isFs ? 0 : '12px',
         background: T.bg,
-        border: `1px solid ${dark ? 'rgba(148,163,184,0.14)' : '#e2e8f0'}`,
+        border: `1px solid ${'#e6e8eb'}`,
         cursor: dragging ? 'grabbing' : 'grab',
         userSelect: 'none', touchAction: 'none',
         '@keyframes topoDash': { to: { strokeDashoffset: -24 } },
@@ -506,8 +481,8 @@ export default function TopoCanvas({
             const dimmed = (activeId && !isIncident) || (hoverEdge && !isHoveredEdge);
             const highlight = isHoveredEdge || isIncident || e.bad;
             const color = highlight
-              ? latencyColor(e.avgDelay, e.bad, e.pending, dark)
-              : (e.pending ? (dark ? '#475569' : '#cbd5e1') : T.chordBase);
+              ? latencyColor(e.avgDelay, e.bad, e.pending)
+              : (e.pending ? '#cbd5e1' : T.chordBase);
             const width = isHoveredEdge ? 2.8 : (e.bad ? 2.3 : (isIncident ? 1.85 : 0.95));
             const opacity = isHoveredEdge ? 1 : (e.bad ? 0.96 : (isIncident ? 0.88 : (dimmed ? 0.03 : overviewOpacity)));
 
@@ -555,7 +530,7 @@ export default function TopoCanvas({
         {layout.nodes.length > 0 && (
         <g style={{ pointerEvents: 'none', filter: T.centerShadow }}>
           <circle cx={CX} cy={CY} r={58} fill={T.centerBg} stroke={T.centerStroke} strokeWidth="1.2" />
-          <circle cx={CX} cy={CY} r={51} fill="none" stroke={layout.badEdges > 0 ? 'rgba(225,29,72,0.38)' : (dark ? 'rgba(16,185,129,0.28)' : 'rgba(99,102,241,0.28)')} strokeWidth="1" strokeDasharray="3 4" />
+          <circle cx={CX} cy={CY} r={51} fill="none" stroke={layout.badEdges > 0 ? 'rgba(225,29,72,0.38)' : 'rgba(0,135,58,0.3)'} strokeWidth="1" strokeDasharray="3 4" />
           {activeNode && peerInfo ? (
             <>
               <text x={CX} y={CY - 14} textAnchor="middle" fill={T.sub} fontSize="10" fontWeight="600" letterSpacing="0.06em">
@@ -564,7 +539,7 @@ export default function TopoCanvas({
               <text x={CX} y={CY + 4} textAnchor="middle" fill={T.label} fontSize="12.5" fontWeight="700" fontFamily={mono}>
                 {activeNode.name.length > 13 ? `${activeNode.name.slice(0, 12)}…` : activeNode.name}
               </text>
-              <text x={CX} y={CY + 22} textAnchor="middle" fill={peerInfo.badCnt > 0 ? '#fb7185' : '#34d399'} fontSize="11" fontWeight="700" fontFamily={mono}>
+              <text x={CX} y={CY + 22} textAnchor="middle" fill={peerInfo.badCnt > 0 ? '#d1293d' : '#00702f'} fontSize="11" fontWeight="700" fontFamily={mono}>
                 {peerInfo.badCnt > 0 ? `${peerInfo.badCnt} 条异常` : (peerInfo.avg ? `均 ${fmtDelay(peerInfo.avg)}` : `${peerInfo.links} 条直连`)}
               </text>
             </>
@@ -576,7 +551,7 @@ export default function TopoCanvas({
               <text x={CX} y={CY + 5} textAnchor="middle" fill={T.sub} fontSize="10.5" fontWeight="600">
                 {layout.isGroupView ? '网络分组' : '全互联节点'}
               </text>
-              <text x={CX} y={CY + 23} textAnchor="middle" fill={layout.badEdges > 0 ? '#fb7185' : '#10b981'} fontSize="10.5" fontWeight="700">
+              <text x={CX} y={CY + 23} textAnchor="middle" fill={layout.badEdges > 0 ? '#fb7185' : '#00873a'} fontSize="10.5" fontWeight="700">
                 {layout.badEdges > 0
                   ? `${layout.badEdges} 条异常`
                   : (layout.avgRtt ? `全网均 ${fmtDelay(layout.avgRtt)}` : '全网正常')}
@@ -592,7 +567,7 @@ export default function TopoCanvas({
             const isSelf = activeId === n.id;
             const isPeer = !!(peerInfo && peerInfo.map[n.id]);
             const dimmed = !!activeId && !isSelf && !isPeer;
-            const statusColor = n.bad ? '#f43f5e' : (n.badLinkCnt > 0 ? '#fb7185' : n.region.color);
+            const statusColor = n.bad ? '#d1293d' : (n.badLinkCnt > 0 ? '#fb7185' : n.region.color);
             const rNode = n.isGroup ? 16 : (isSelf ? 12.5 : 9.5);
 
             // 外向标签几何定位: 严格沿半径向外推开, 绝不进入连线内部
@@ -621,7 +596,7 @@ export default function TopoCanvas({
                 {(n.bad || isSelf) && (
                   <circle
                     cx={n.x} cy={n.y} r={rNode + 5}
-                    fill="none" stroke={n.bad ? '#f43f5e' : statusColor} strokeWidth="1.5"
+                    fill="none" stroke={n.bad ? '#d1293d' : statusColor} strokeWidth="1.5"
                     style={{
                       transformOrigin: `${n.x}px ${n.y}px`,
                       animation: 'topoPulse 2.2s ease-out infinite',
@@ -632,7 +607,7 @@ export default function TopoCanvas({
                 <circle cx={n.x} cy={n.y} r={rNode + 4} fill={statusColor} opacity={isSelf ? 0.28 : 0.14} />
                 {/* 节点外环 + 深色/浅色核心 + 状态内点 */}
                 <circle cx={n.x} cy={n.y} r={rNode} fill={T.nodeCore} stroke={statusColor} strokeWidth={isSelf ? 2.8 : 2.2} />
-                <circle cx={n.x} cy={n.y} r={isSelf ? 4.5 : 3.4} fill={n.bad ? '#f43f5e' : (n.badLinkCnt > 0 ? '#fbbf24' : '#10b981')} />
+                <circle cx={n.x} cy={n.y} r={isSelf ? 4.5 : 3.4} fill={n.bad ? '#d1293d' : (n.badLinkCnt > 0 ? '#fbbf24' : '#00873a')} />
 
                 {/* 节点外向标签 */}
                 <text
@@ -652,7 +627,7 @@ export default function TopoCanvas({
                     x={lx}
                     y={ly + (isTopBottom ? (sin < 0 ? -15 : 15) : 14)}
                     textAnchor={anchor}
-                    fill={latencyColor(peer.ms, peer.bad, false, dark)}
+                    fill={latencyColor(peer.ms, peer.bad, false)}
                     fontSize="10.5"
                     fontWeight="700"
                     fontFamily={mono}
@@ -672,7 +647,7 @@ export default function TopoCanvas({
           position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
           alignItems: 'center', justifyContent: 'center', pointerEvents: 'none', gap: 1,
         }}>
-          <Box sx={{ width: 12, height: 12, borderRadius: '50%', bgcolor: '#10b981', boxShadow: '0 0 16px #10b981' }} />
+          <Box sx={{ width: 12, height: 12, borderRadius: '50%', bgcolor: '#00873a', boxShadow: '0 0 16px #10b981' }} />
           <Typography sx={{ fontSize: 14, fontWeight: 600, color: T.hudText }}>
             {state.badOnly ? '当前时间窗口内无异常节点或链路' : '当前筛选条件下没有匹配的节点'}
           </Typography>
@@ -689,7 +664,7 @@ export default function TopoCanvas({
         }}
       >
         <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75 }}>
-          <Box sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: layout.badEdges > 0 ? '#f43f5e' : '#10b981', boxShadow: layout.badEdges > 0 ? '0 0 8px #f43f5e' : '0 0 8px #10b981' }} />
+          <Box sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: layout.badEdges > 0 ? '#d1293d' : '#00873a', boxShadow: layout.badEdges > 0 ? 'none' : 'none' }} />
           <Typography sx={{ fontSize: 12, fontWeight: 700, color: T.hudText }}>
             {layout.badEdges > 0 ? `${layout.badEdges} 条异常专线` : '全网骨干正常'}
           </Typography>
@@ -705,7 +680,7 @@ export default function TopoCanvas({
             component="button"
             onClick={() => onSelectNode && onSelectNode(activeNode.addr)}
             sx={{
-              border: 'none', bgcolor: 'rgba(99,102,241,0.18)', color: dark ? '#a5b4fc' : '#4f46e5',
+              border: 'none', bgcolor: '#e7f5ec', color: '#00702f',
               fontSize: 11, fontWeight: 700, px: 1, py: '2px', borderRadius: '6px', cursor: 'pointer',
             }}
           >
@@ -727,12 +702,11 @@ export default function TopoCanvas({
           ['放大', <AddIcon sx={{ fontSize: 16 }} />, () => setZoom((z) => Math.min(2.8, Number((z * 1.18).toFixed(2))))],
           ['缩小', <RemoveIcon sx={{ fontSize: 16 }} />, () => setZoom((z) => Math.max(0.65, Number((z * 0.85).toFixed(2))))],
           ['重置视图', <RestartAltIcon sx={{ fontSize: 16 }} />, resetView],
-          [dark ? '切换浅色画布' : '切换深色画布', dark ? <LightModeOutlinedIcon sx={{ fontSize: 16 }} /> : <DarkModeOutlinedIcon sx={{ fontSize: 16 }} />, toggleDark],
           [isFs ? '退出全屏' : '全屏查看', isFs ? <FullscreenExitIcon sx={{ fontSize: 16 }} /> : <FullscreenIcon sx={{ fontSize: 16 }} />, toggleFs],
         ].map(([tip, icon, fn]) => (
           <Tooltip key={tip} title={tip} arrow>
             <IconButton size="small" onClick={fn} aria-label={tip}
-              sx={{ color: T.hudSub, p: '5px', '&:hover': { color: T.hudText, bgcolor: dark ? 'rgba(255,255,255,0.08)' : 'rgba(15,23,42,0.06)' } }}>
+              sx={{ color: T.hudSub, p: '5px', '&:hover': { color: T.hudText, bgcolor: 'rgba(15,23,42,0.06)' } }}>
               {icon}
             </IconButton>
           </Tooltip>
@@ -763,10 +737,7 @@ export default function TopoCanvas({
           display: { xs: 'none', sm: 'inline-flex' }, alignItems: 'center', gap: 1.25,
           px: 1.25, py: 0.5, borderRadius: '8px', bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(8px)',
         }}>
-          {(dark
-            ? [['<30ms', '#34d399'], ['30-80ms', '#38bdf8'], ['80-150ms', '#818cf8'], ['≥150ms', '#fbbf24'], ['告警', '#fb7185']]
-            : [['<30ms', '#059669'], ['30-80ms', '#0284c7'], ['80-150ms', '#4f46e5'], ['≥150ms', '#d97706'], ['告警', '#e11d48']]
-          ).map(([lbl, c]) => (
+          {[['<30ms', '#00873a'], ['30-80ms', '#0b84c6'], ['80-150ms', '#5b5bd6'], ['≥150ms', '#d9822b'], ['告警', '#d1293d']].map(([lbl, c]) => (
             <Box key={lbl} sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
               <Box sx={{ width: 10, height: 2, borderRadius: 1, bgcolor: c }} />
               <Typography sx={{ fontSize: 10.5, color: T.hudSub, fontFamily: mono }}>{lbl}</Typography>
@@ -775,7 +746,7 @@ export default function TopoCanvas({
         </Box>
       </Box>
 
-      {/* 玻璃态悬浮提示卡(节点 / 双向链路) */}
+      {/* 悬浮提示卡(节点 / 双向链路) */}
       {(hoverEdge || (hoverNode && layout.nodeMap[hoverNode])) && (
         <Box
           sx={{
@@ -784,33 +755,32 @@ export default function TopoCanvas({
             top: Math.min(Math.max(mousePos.y + 14, 52), (wrapRef.current ? wrapRef.current.clientHeight - 130 : 400)),
             pointerEvents: 'none', zIndex: 20, minWidth: 200, maxWidth: 260,
             px: 1.5, py: 1.1, borderRadius: '10px',
-            bgcolor: 'rgba(15,23,42,0.94)', color: '#e2e8f0',
-            border: '1px solid rgba(148,163,184,0.22)', boxShadow: '0 12px 32px rgba(0,0,0,0.45)',
-            backdropFilter: 'blur(12px)',
+            bgcolor: '#fff', color: '#14181f',
+            border: '1px solid #e6e8eb', boxShadow: '0 10px 30px rgba(20,24,31,.14)',
           }}
         >
           {hoverEdge ? (
             hoverEdge.isGroup ? (
               <>
                 <Typography sx={{ fontSize: 12.5, fontWeight: 700, mb: 0.5 }}>{hoverEdge.aName} ↔ {hoverEdge.bName}</Typography>
-                <Typography sx={{ fontSize: 11.5, color: '#94a3b8' }}>
-                  跨组链路 {hoverEdge.total} 条 · {hoverEdge.badCount > 0 ? <b style={{ color: '#fb7185' }}>异常 {hoverEdge.badCount} 条</b> : <span style={{ color: '#34d399' }}>全部正常</span>}
+                <Typography sx={{ fontSize: 11.5, color: '#566070' }}>
+                  跨组链路 {hoverEdge.total} 条 · {hoverEdge.badCount > 0 ? <b style={{ color: '#d1293d' }}>异常 {hoverEdge.badCount} 条</b> : <span style={{ color: '#00702f' }}>全部正常</span>}
                 </Typography>
               </>
             ) : (
               <>
                 <Typography sx={{ fontSize: 12.5, fontWeight: 700, mb: 0.6 }}>{hoverEdge.aName} ↔ {hoverEdge.bName}</Typography>
                 {hoverEdge.ab && (
-                  <Typography sx={{ fontSize: 11.5, fontFamily: mono, color: hoverEdge.ab.bad ? '#fb7185' : '#cbd5e1', lineHeight: 1.6 }}>
-                    → {fmtDelay(hoverEdge.ab.delay)} · 丢包 {hoverEdge.ab.loss != null ? `${hoverEdge.ab.loss.toFixed(1)}%` : '-'} {hoverEdge.ab.bad ? '⚠' : ''}
+                  <Typography sx={{ fontSize: 11.5, fontFamily: mono, color: hoverEdge.ab.bad ? '#d1293d' : '#566070', lineHeight: 1.6 }}>
+                    → {fmtDelay(hoverEdge.ab.delay)} · 丢包 {hoverEdge.ab.loss != null ? `${hoverEdge.ab.loss.toFixed(1)}%` : '-'}
                   </Typography>
                 )}
                 {hoverEdge.ba && (
-                  <Typography sx={{ fontSize: 11.5, fontFamily: mono, color: hoverEdge.ba.bad ? '#fb7185' : '#cbd5e1', lineHeight: 1.6 }}>
-                    ← {fmtDelay(hoverEdge.ba.delay)} · 丢包 {hoverEdge.ba.loss != null ? `${hoverEdge.ba.loss.toFixed(1)}%` : '-'} {hoverEdge.ba.bad ? '⚠' : ''}
+                  <Typography sx={{ fontSize: 11.5, fontFamily: mono, color: hoverEdge.ba.bad ? '#d1293d' : '#566070', lineHeight: 1.6 }}>
+                    ← {fmtDelay(hoverEdge.ba.delay)} · 丢包 {hoverEdge.ba.loss != null ? `${hoverEdge.ba.loss.toFixed(1)}%` : '-'}
                   </Typography>
                 )}
-                <Typography sx={{ fontSize: 10.5, color: '#64748b', mt: 0.6 }}>点击连线查看完整告警诊断</Typography>
+                <Typography sx={{ fontSize: 10.5, color: '#7d8795', mt: 0.6 }}>点击连线查看完整告警诊断</Typography>
               </>
             )
           ) : (() => {
@@ -819,21 +789,21 @@ export default function TopoCanvas({
             return (
               <>
                 <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mb: 0.4 }}>
-                  <Box sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: n.bad ? '#f43f5e' : n.region.color }} />
+                  <Box sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: n.bad ? '#d1293d' : n.region.color }} />
                   <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{n.name}</Typography>
                 </Box>
                 {n.isGroup ? (
-                  <Typography sx={{ fontSize: 11.5, color: '#94a3b8' }}>
+                  <Typography sx={{ fontSize: 11.5, color: '#566070' }}>
                     成员 {n.count} 个（探测 {n.probes}）· 点击下钻
                   </Typography>
                 ) : (
                   <>
-                    <Typography sx={{ fontSize: 11.5, fontFamily: mono, color: '#94a3b8' }}>{n.addr}</Typography>
-                    <Typography sx={{ fontSize: 11.5, color: n.bad ? '#fb7185' : '#34d399', mt: 0.25 }}>
+                    <Typography sx={{ fontSize: 11.5, fontFamily: mono, color: '#566070' }}>{n.addr}</Typography>
+                    <Typography sx={{ fontSize: 11.5, color: n.bad ? '#d1293d' : '#00702f', mt: 0.25 }}>
                       {n.bad ? '节点不可达' : `${n.region.label} · ${n.source ? '探测节点' : '被测目标'}`}
                     </Typography>
-                    {asn && <Typography sx={{ fontSize: 11, color: '#a5b4fc', mt: 0.25 }}>{asnShort(asn)}</Typography>}
-                    <Typography sx={{ fontSize: 10.5, color: '#64748b', mt: 0.5 }}>点击锁定聚焦该节点直连专线</Typography>
+                    {asn && <Typography sx={{ fontSize: 11, color: '#566070', mt: 0.25 }}>{asnShort(asn)}</Typography>}
+                    <Typography sx={{ fontSize: 10.5, color: '#7d8795', mt: 0.5 }}>点击锁定聚焦该节点直连专线</Typography>
                   </>
                 )}
               </>

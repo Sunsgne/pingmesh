@@ -24,12 +24,12 @@ const gradient = (alpha) => {
   try {
     return {
       color: new window.echarts.graphic.LinearGradient(0, 0, 0, 1, [
-        { offset: 0, color: `rgba(99,102,241,${alpha})` },
-        { offset: 1, color: 'rgba(99,102,241,.02)' },
+        { offset: 0, color: `rgba(0,135,58,${alpha})` },
+        { offset: 1, color: 'rgba(0,135,58,.02)' },
       ]),
     };
   } catch (e) {
-    return { color: 'rgba(99,102,241,.15)' };
+    return { color: 'rgba(0,135,58,.15)' };
   }
 };
 
@@ -93,18 +93,18 @@ export function miniChartOption(raw) {
       axisLine: { show: false }, axisTick: { show: false },
     },
     yAxis: [
-      { type: 'value', min: 0, scale: false, axisLabel: { fontSize: 10, color: palette.text3, hideOverlap: true }, splitLine: { lineStyle: { color: '#f1f5f9' } }, splitNumber: 3 },
+      { type: 'value', min: 0, scale: false, axisLabel: { fontSize: 10, color: palette.text3, hideOverlap: true }, splitLine: { lineStyle: { color: '#f0f1f3' } }, splitNumber: 3 },
       { type: 'value', min: 0, max: 100, show: false },
     ],
     series: [
       {
         name: '延迟', type: 'line', animation: false, showSymbol: false, smooth: false, connectNulls: false, clip: true,
-        itemStyle: { color: palette.primary2 }, lineStyle: { width: 2 }, areaStyle: gradient(0.28),
+        itemStyle: { color: palette.primary2 }, lineStyle: { width: 1.6 }, areaStyle: gradient(0.14),
         data: bridged(d && d.avgdelay),
       },
       {
         name: '丢包率', type: 'line', yAxisIndex: 1, animation: false, showSymbol: false, connectNulls: false, clip: true,
-        itemStyle: { color: '#f43f5e' }, lineStyle: { width: 1.4, type: 'dashed' },
+        itemStyle: { color: palette.red }, lineStyle: { width: 1.4, type: 'dashed' },
         data: bridged(d && d.losspk),
       },
     ],
@@ -155,12 +155,14 @@ export function bigChartOption(raw) {
     toolbox: { show: false, feature: { brush: { type: ['lineX'] } } },
     brush: {
       xAxisIndex: 0, brushType: 'lineX', brushMode: 'single', transformable: false, throttleType: 'debounce',
-      brushStyle: { borderWidth: 1, color: 'rgba(99,102,241,.12)', borderColor: 'rgba(99,102,241,.6)' },
+      brushStyle: { borderWidth: 1, color: 'rgba(0,135,58,.12)', borderColor: 'rgba(0,135,58,.6)' },
       outOfBrush: { colorAlpha: 1 },
     },
     dataZoom: [{
-      type: 'slider', height: 20, bottom: 8, borderColor: 'transparent', backgroundColor: '#f1f5f9',
-      fillerColor: 'rgba(99,102,241,.15)', handleStyle: { color: palette.primary2 }, realtime: false, throttle: 100, filterMode: 'none',
+      type: 'slider', height: 20, bottom: 8, borderColor: 'transparent', backgroundColor: '#f0f1f3',
+      fillerColor: 'rgba(0,135,58,.15)', handleStyle: { color: palette.primary2 }, moveHandleStyle: { color: '#bbdfca' },
+      dataBackground: { lineStyle: { color: '#c9ced6' }, areaStyle: { color: '#e6e8eb' } },
+      selectedDataBackground: { lineStyle: { color: '#86c9a0' }, areaStyle: { color: '#d5ecde' } }, realtime: false, throttle: 100, filterMode: 'none',
     }],
     xAxis: {
       data: (d && d.lastcheck) || [], boundaryGap: false, axisLine: { lineStyle: { color: palette.border } },
@@ -170,7 +172,7 @@ export function bigChartOption(raw) {
     yAxis: [
       {
         type: 'value', name: '延迟(ms)', min: 0, scale: false, position: 'left', nameTextStyle: { color: palette.text3 },
-        axisLabel: { color: palette.text3, fontSize: 11, hideOverlap: true, formatter: fmtChartVal }, splitLine: { lineStyle: { color: '#f1f5f9' } },
+        axisLabel: { color: palette.text3, fontSize: 11, hideOverlap: true, formatter: fmtChartVal }, splitLine: { lineStyle: { color: '#f0f1f3' } },
       },
       {
         type: 'value', name: '丢包率(%)', min: 0, max: 100, position: 'right', nameTextStyle: { color: palette.text3 },
@@ -178,10 +180,10 @@ export function bigChartOption(raw) {
       },
     ],
     series: [
-      line('最大延迟', '#a5b4fc', { areaStyle: { opacity: 0.12 }, lineStyle: { width: 1.2 }, data: bridged(d && d.maxdelay) }),
-      line('最小延迟', '#c4b5fd', { areaStyle: { opacity: 0.12 }, lineStyle: { width: 1.2 }, data: bridged(d && d.mindelay) }),
-      line('平均延迟', palette.primary2, { lineStyle: { width: 2.2 }, areaStyle: gradient(0.3), data: bridged(d && d.avgdelay) }),
-      line('丢包率', '#f43f5e', { yAxisIndex: 1, smooth: false, lineStyle: { width: 1.8, type: 'dashed' }, data: bridged(d && d.losspk) }),
+      line('最大延迟', '#86c9a0', { areaStyle: { opacity: 0.12 }, lineStyle: { width: 1.2 }, data: bridged(d && d.maxdelay) }),
+      line('最小延迟', '#b5dcc4', { areaStyle: { opacity: 0.12 }, lineStyle: { width: 1.2 }, data: bridged(d && d.mindelay) }),
+      line('平均延迟', palette.primary2, { lineStyle: { width: 1.8 }, areaStyle: gradient(0.14), data: bridged(d && d.avgdelay) }),
+      line('丢包率', palette.red, { yAxisIndex: 1, smooth: false, lineStyle: { width: 1.8, type: 'dashed' }, data: bridged(d && d.losspk) }),
       line('抖动', palette.yellow, { lineStyle: { width: 1.6 }, data: bridged((d && d.jitter) || []) }),
     ],
   };

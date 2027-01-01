@@ -1,19 +1,24 @@
 import { useCallback, useEffect, useMemo, useState } from 'react';
-import { Box, Button, Checkbox, Chip, Stack, TextField, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
-import { EmptyState, Panel, Spinner, StatCard } from '../components/ui';
-import { STAT_ICONS } from '../components/icons';
-import { cardGrid, gridCols, PingCard } from '../components/PingCard';
-import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
+import { RefreshCw, Search } from 'lucide-react';
+import { Button } from '../components/shadcn/button';
+import { Card, Dot, Kpis, Segmented, Tag } from '../components/shadcn/primitives';
+import { usePingSeries } from '../components/PingCard';
+import { Sparkline } from '../components/Sparkline';
+import { TopbarTime, useTimeWindow } from '../components/TimeFilter';
 import PingChartDialog from '../components/PingChartDialog';
-import { delayLevel, fmtMs, getJSON, meshQueryString, nodeBase, nodeName, sourceNodes } from '../api';
+import { asnLookup, asnShort, delayLevel, delayRisePct, fmtMs, getJSON, loadPref, meshQueryString, nodeBase, nodeName, savePref, sourceNodes } from '../api';
 import { useApp } from '../boot';
-import { mono, palette } from '../theme';
+import { cityOf, cn } from '../lib/utils';
 
 export default function Overview({ config: rootCfg }) {
   const { navigate } = useApp();
   const tw = useTimeWindow('index-time', 120);
   const nodes = useMemo(() => sourceNodes(rootCfg), [rootCfg]);
-  const [agent, setAgent] = useState(rootCfg.Addr);
+  // ?agent=&target=&view= 由 ⌘K 面板带入
+  const params = useMemo(() => new URLSearchParams(window.location.search), []);
+  const [agent, setAgent] = useState(() => (nodes.some((n) => n.Addr === params.get('agent')) ? params.get('agent') : rootCfg.Addr));
+  const [view, setView] = useState(() => (params.get('view') === 'cards' || loadPref('sp-overview-view', 'list') === 'cards' ? 'cards' : 'list'));
+  const changeView = (v) => { setView(v); savePref('sp-overview-view', v); };
   const [matrix, setMatrix] = useState(null);
   const [loading, setLoading] = useState(true);
   const [err, setErr] = useState(false);
@@ -22,7 +27,6 @@ export default function Overview({ config: rootCfg }) {
   const [kw, setKw] = useState('');
   const [chart, setChart] = useState(null);
 
-  const isSelf = agent === rootCfg.Addr;
   const base = nodeBase(rootCfg, agent);
   // 集群全网已同步 Network 配置，切节点 0 延迟直接读取本地副本，无需多余拉取远端 /api/config.json
   const agentMember = (rootCfg.Network || {})[agent] || { Addr: agent, Name: nodeName(rootCfg, agent), Ping: [] };
@@ -139,171 +143,208 @@ export default function Overview({ config: rootCfg }) {
     });
   };
 
+  useEffect(() => {
+    const t = params.get('target');
+    if (t && rawTargets.includes(t)) openChartFor(agent, t);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
   const manualRefresh = useCallback(() => {
     tw.refresh();
     loadFleet(true);
   }, [tw, loadFleet]);
 
   const hasFleetAlert = (fleet.bad > 0) || ((fleet.failed || []).length > 0) || (fleet.diag && fleet.diag.bad_cells > 0);
+  const suspects = (fleet.diag && fleet.diag.suspects) || [];
+  const badCountOf = (addr) => {
+    const row = matrix && matrix.rows && matrix.rows[addr];
+    if (!row || !row.cells) return 0;
+    return Object.entries(row.cells).filter(([t, c]) => t !== addr && c && c.points > 0 && delayLevel(c.avgdelay, c.loss, c.baseline) >= 3).length;
+  };
+  const failedSet = new Set(fleet.failed || []);
+  const pickAgent = (addr) => setAgent(addr);
+  const rows = targets.map((t) => ({
+    t, name: nodeName(rootCfg, t), cell: currentCells[t], apiurl: base ? `${base}/api/ping.json?ip=${t}` : `/api/ping.json?ip=${t}`,
+  }));
 
   return (
-    <>
-      <Box sx={{ ...gridCols(4), mb: 2 }}>
-        <StatCard tone="indigo" icon={STAT_ICONS.nodes} value={`${fleet.online} / ${nodes.length}`} label="在线探测节点" />
-        <StatCard tone="green" icon={STAT_ICONS.globe} value={fleet.links} label="全网监测链路" />
-        <StatCard tone="yellow" icon={STAT_ICONS.clock} value={fleet.avg} label={`全网平均延迟 (${tw.label})`} />
-        <StatCard tone={fleet.bad > 0 ? 'red' : 'green'} icon={STAT_ICONS.warn} value={fleet.bad} label={`全网异常链路 (${tw.label})`} />
-      </Box>
+    <div className="flex flex-col gap-3.5">
+      <TopbarTime tw={tw}>
+        <Button size="icon" className="size-[30px] max-[900px]:size-9" onClick={manualRefresh} aria-label="刷新" title="刷新"><RefreshCw className={loading ? 'animate-spin' : ''} /></Button>
+      </TopbarTime>
+
+      <Kpis items={[
+        { label: '在线探测节点', value: fleet.online, unit: `/ ${nodes.length}`, sub: failedSet.size ? `${failedSet.size} 个无法访问` : '全部在线', tone: failedSet.size ? 'bad' : undefined },
+        { label: '全网监测链路', value: fleet.links, unit: '条', sub: '单向链路' },
+        { label: '全网平均延迟', value: fleet.avg === '-' ? '-' : fleet.avg.replace(' ms', ''), unit: 'ms', sub: tw.label },
+        { label: '全网异常链路', value: fleet.bad, unit: '条', sub: tw.label, tone: fleet.bad > 0 ? 'bad' : undefined },
+      ]} />
 
       {err && !matrix && (
-        <Box sx={{ mb: 2, px: 2.25, py: 1.5, borderRadius: '12px', border: '1px solid #fecaca', bgcolor: '#fff5f5', display: 'flex', alignItems: 'center', gap: 1.5, flexWrap: 'wrap' }}>
-          <Typography sx={{ fontSize: 13, color: '#b91c1c', flex: 1 }}>全网态势数据加载失败，请稍后重试</Typography>
-          <Button size="small" variant="outlined" color="error" onClick={() => loadFleet(true)}>重试</Button>
-        </Box>
+        <Card className="flex items-center gap-3 border-danger-line px-4 py-3">
+          <span className="flex-1 text-[13px] text-danger">全网数据加载失败，请稍后重试</span>
+          <Button onClick={() => loadFleet(true)}>重试</Button>
+        </Card>
       )}
 
       {matrix && (
-        <Box sx={{
-          mb: 2, borderRadius: '14px', overflow: 'hidden',
-          border: `1px solid ${hasFleetAlert ? '#fecaca' : palette.border}`,
-          bgcolor: hasFleetAlert ? '#fffafa' : '#fff',
-          boxShadow: '0 2px 10px rgba(15,23,42,.04)',
-        }}>
-          <Box sx={{
-            display: 'flex', alignItems: 'center', gap: 1.25, px: 2.25, py: 1.5, flexWrap: 'wrap',
-            borderBottom: `1px solid ${hasFleetAlert ? '#fde2e2' : palette.border}`,
-            bgcolor: hasFleetAlert ? '#fff1f1' : palette.bg,
-          }}>
-            <Box component="span" sx={{ width: 9, height: 9, borderRadius: '50%', bgcolor: hasFleetAlert ? '#ef4444' : '#10b981' }} />
-            <Typography sx={{ fontSize: 14, fontWeight: 800, color: hasFleetAlert ? '#b91c1c' : '#047857' }}>
-              {hasFleetAlert ? '故障定位' : '全网态势正常'}
-            </Typography>
-            <Typography sx={{ fontSize: 12.5, color: palette.text2 }}>
-              {hasFleetAlert
-                ? (fleet.diag && fleet.diag.bad_cells > 0
-                  ? `${fleet.diag.headline} · 覆盖 ${fleet.diag.bad_cells} 条异常链路`
-                  : `当前窗口检测到 ${fleet.bad} 条异常链路`)
-                : `${fleet.online} 个在线探测节点 · ${fleet.links} 条监测链路均健康`}
-            </Typography>
-            <Box sx={{ flex: 1 }} />
-            <Button size="small" variant="text" onClick={() => navigate('/pingmesh.html')}
-              sx={{ py: '3px', px: 1.25, fontSize: 12, color: palette.primary, '&:hover': { color: palette.primary, bgcolor: 'rgba(79,70,229,.06)' } }}>
-              打开矩阵定位 →
-            </Button>
-          </Box>
-          {hasFleetAlert && (fleet.diag && fleet.diag.suspects && fleet.diag.suspects.length > 0) && (
-            <Box sx={{ px: 2.25, pt: 1.5, display: 'grid', gap: 1, gridTemplateColumns: 'repeat(auto-fill, minmax(260px, 1fr))' }}>
-              {fleet.diag.suspects.slice(0, 4).map((s, i) => (
-                <Box key={`${s.kind}|${s.node}|${s.peer || ''}|${i}`}
-                  sx={{ p: '9px 11px', borderRadius: '8px', border: '1px solid #fecaca', bgcolor: '#fff' }}>
-                  <Stack direction="row" alignItems="center" gap={0.75} flexWrap="wrap">
-                    <Chip size="small" label={s.kind_label}
-                      sx={{ height: 20, fontSize: 11, bgcolor: '#fef2f2', border: '1px solid #fca5a5', color: '#b91c1c', fontWeight: 700 }} />
-                    <Typography component="span" sx={{ fontWeight: 800, fontSize: 13, color: palette.text }}>
-                      {s.kind.startsWith('node_') ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`}
-                    </Typography>
-                    <Box sx={{ flex: 1 }} />
-                    <Typography component="span" sx={{ fontSize: 11, color: palette.text3, fontFamily: mono }}>{s.confidence}%</Typography>
-                  </Stack>
-                  <Typography sx={{ fontSize: 11.5, color: palette.text2, mt: 0.5, lineHeight: 1.45 }}>{s.evidence}</Typography>
-                </Box>
-              ))}
-            </Box>
+        <Card className={hasFleetAlert ? 'border-danger-line' : ''}>
+          {hasFleetAlert && suspects.length > 0 ? suspects.slice(0, 4).map((s, i) => {
+            const isLink = !s.kind.startsWith('node_');
+            return (
+              <div key={`${s.kind}|${s.node}|${s.peer || ''}|${i}`} className="flex flex-wrap items-center gap-x-3 gap-y-2 border-b border-line px-4 py-3 last:border-0">
+                <Dot tone="bad" />
+                <div className="min-w-0 flex-1 basis-64">
+                  <div className="text-[13px]">
+                    <b className="font-semibold">故障定位：<span className="font-mono">{isLink ? `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}` : s.node}</span> {s.kind_label}</b>
+                    <span className="ml-2 text-xs text-muted">置信度 {s.confidence}%</span>
+                  </div>
+                  <div className="mt-0.5 text-[13px] text-secondary">{s.evidence}</div>
+                </div>
+                <Button onClick={() => navigate('/pingmesh.html')}>打开矩阵定位</Button>
+                {isLink && s.ip && s.peer_ip && <Button variant="default" onClick={() => navigate(`/tools.html?type=mtr&from=${encodeURIComponent(s.ip)}&target=${encodeURIComponent(s.peer_ip)}`)}>运行 MTR</Button>}
+              </div>
+            );
+          }) : (
+            <div className="flex items-center gap-3 px-4 py-3">
+              <Dot tone={hasFleetAlert ? 'bad' : 'ok'} />
+              <span className="min-w-0 flex-1 text-[13px]">
+                {hasFleetAlert
+                  ? (fleet.bad > 0 ? `检测到 ${fleet.bad} 条异常链路` : `${failedSet.size} 个探测节点无法访问：${[...failedSet].map((a) => nodeName(rootCfg, a)).join('、')}`)
+                  : `全网正常，${fleet.links} 条链路没有异常`}
+              </span>
+              <Button onClick={() => navigate('/pingmesh.html')}>打开矩阵</Button>
+            </div>
           )}
-          <Box sx={{ px: 2.25, py: 1.5 }}>
-            {fleet.topBad.length > 0 ? (
-              <>
-                <Typography sx={{ fontSize: 11, color: palette.text3, fontWeight: 700, letterSpacing: '.06em', mb: 1 }}>优先关注的链路（偏离基线 · 点击看曲线）</Typography>
-                <Stack direction="row" flexWrap="wrap" gap={0.75}>
-                  {fleet.topBad.map((b) => (
-                    <Chip key={`${b.from}|${b.to}`} size="small" clickable onClick={() => openChartFor(b.from, b.to)}
-                      label={`${b.fromName} → ${b.toName} · ${fmtMs(b.delay)}ms / ${b.loss.toFixed(1)}%`}
-                      sx={{ bgcolor: '#fef2f2', border: '1px solid #fca5a5', color: '#b91c1c', fontWeight: 600, fontFamily: mono, fontSize: 11.5, '&:hover': { bgcolor: '#fee2e2' } }} />
-                  ))}
-                </Stack>
-              </>
-            ) : (
-              <Typography sx={{ fontSize: 12.5, color: palette.text3 }}>
-                全网链路健康。切换到矩阵的「基线漂移雷达(Δms)」口径可提前看到偏离自身常态的链路。
-              </Typography>
-            )}
-          </Box>
-        </Box>
+          {fleet.topBad.length > 0 && (
+            <div className="flex flex-wrap items-center gap-2 border-t border-line px-4 py-2.5">
+              <span className="text-xs text-muted">优先关注</span>
+              {fleet.topBad.map((b) => (
+                <button key={`${b.from}|${b.to}`} type="button" onClick={() => openChartFor(b.from, b.to)} className="rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
+                  <Tag tone="bad" className="py-1 font-mono">{b.fromName} → {b.toName} · {b.loss > 0 ? `丢包 ${b.loss.toFixed(1)}%` : `${fmtMs(b.delay)} ms`}</Tag>
+                </button>
+              ))}
+            </div>
+          )}
+        </Card>
       )}
 
-      <Panel
-        title="正向 Ping 监控"
-        sub="点击任意卡片查看高清曲线、正反向对照与告警规则判定"
-        actions={(
-          <>
-            {loading && <Spinner />}
-            <Button size="small" variant="outlined" onClick={manualRefresh} sx={{ py: '4px', fontSize: 12.5, minWidth: 0 }}>刷新</Button>
-          </>
-        )}
-      >
-        <TimeToolbar tw={tw} />
-        <Stack direction="row" flexWrap="wrap" gap={1} sx={{ mb: 1.75 }}>
+      <Card className="grid grid-cols-[196px_minmax(0,1fr)] overflow-hidden max-[900px]:block">
+        <div className="border-r border-border bg-sidebar px-2 py-2.5 max-[900px]:hidden">
+          <div className="px-2 pb-2 pt-0.5 text-xs text-muted">探测源 · 选一个节点</div>
           {nodes.map((n) => {
-            const active = n.Addr === agent;
-            const nodeRow = matrix && matrix.rows && matrix.rows[n.Addr];
-            const nodeBadCnt = nodeRow && nodeRow.cells
-              ? Object.entries(nodeRow.cells).filter(([t, c]) => t !== n.Addr && c && c.points > 0 && delayLevel(c.avgdelay, c.loss, c.baseline) >= 3).length
-              : 0;
+            const cnt = badCountOf(n.Addr);
+            const down = failedSet.has(n.Addr);
             return (
-              <Chip key={n.Addr} label={nodeBadCnt > 0 ? `${n.Name} (${nodeBadCnt})` : n.Name} clickable onClick={() => setAgent(n.Addr)}
-                sx={{
-                  height: 30, fontSize: 12.5, borderRadius: 999, '@media (max-width:900px)': { height: 28, fontSize: 12 },
-                  ...(active
-                    ? { bgcolor: palette.primary, color: '#fff', '&:hover': { bgcolor: palette.primary } }
-                    : nodeBadCnt > 0
-                      ? { bgcolor: '#fef2f2', border: '1px solid #fca5a5', color: '#b91c1c', fontWeight: 600, '&:hover': { bgcolor: '#fee2e2' } }
-                      : { bgcolor: '#fff', border: `1px solid ${palette.border}`, color: palette.text2, '&:hover': { bgcolor: '#fff', borderColor: palette.primary2, color: palette.primary } }),
-                }} />
+              <button key={n.Addr} type="button" aria-pressed={n.Addr === agent} onClick={() => pickAgent(n.Addr)} title={n.Addr}
+                className={cn('my-px flex h-8 w-full items-center gap-2 rounded-md px-2 text-left font-mono text-xs text-secondary outline-none hover:bg-accent/70 focus-visible:ring-2 focus-visible:ring-primary/40', n.Addr === agent && 'bg-accent font-semibold text-foreground')}>
+                <Dot tone={down || cnt > 0 ? 'bad' : 'ok'} />
+                <span className="min-w-0 flex-1 truncate">{n.Name}</span>
+                {cnt > 0 && <Tag tone="bad" className="font-sans">{cnt}</Tag>}
+              </button>
             );
           })}
-        </Stack>
-
-        <Stack direction="row" alignItems="center" flexWrap="wrap" gap={1.25} sx={{ mb: 2 }}>
-          <Box component="label" sx={{
-            display: 'inline-flex', alignItems: 'center', gap: '6px', fontSize: 12.5, fontWeight: 600,
-            color: badOnly ? '#b91c1c' : palette.text2, cursor: 'pointer', userSelect: 'none',
-            px: 1.25, py: '4px', borderRadius: 2, border: `1px solid ${badOnly ? '#fca5a5' : palette.border}`,
-            bgcolor: badOnly ? '#fef2f2' : '#fff',
-          }}>
-            <Checkbox size="small" checked={badOnly} onChange={(e) => setBadOnly(e.target.checked)} sx={{ p: 0, '& svg': { fontSize: 17 } }} />
-            仅看异常
-          </Box>
-          <ToggleButtonGroup exclusive size="small" value={sortBy} onChange={(_, v) => v && setSortBy(v)}
-            sx={{ '& .MuiToggleButton-root': { py: '4px', px: '10px', fontSize: 12 } }}>
-            <ToggleButton value="anomaly">异常优先</ToggleButton>
-            <ToggleButton value="delay">延迟降序</ToggleButton>
-            <ToggleButton value="default">配置顺序</ToggleButton>
-          </ToggleButtonGroup>
-          <TextField size="small" placeholder="搜索目标名 / IP" value={kw} onChange={(e) => setKw(e.target.value)}
-            sx={{ width: 170, '& .MuiOutlinedInput-input': { py: '5px', px: '9px', fontSize: 12.5 } }} />
-          <Typography sx={{ fontSize: 12, color: palette.text3, ml: 'auto' }}>
-            {agentName} · 显示 {targets.length} / {rawTargets.length} 个目标
-          </Typography>
-        </Stack>
-
-        {rawTargets.length === 0 && (
-          <EmptyState icon="📡">当前节点没有配置监测目标，请到「系统配置 - 节点管理」中添加</EmptyState>
-        )}
-        {rawTargets.length > 0 && targets.length === 0 && (
-          <EmptyState icon="✅">{badOnly ? `${agentName} 在当前窗口下所有目标均正常` : '没有匹配的目标节点'}</EmptyState>
-        )}
-        <Box sx={cardGrid}>
-          {targets.map((t) => {
-            const tname = nodeName(rootCfg, t);
-            const apiurl = base ? `${base}/api/ping.json?ip=${t}` : `/api/ping.json?ip=${t}`;
-            return (
-              <PingCard key={`${agent}|${t}`} title={`${agentName} → ${tname}`} target={t} apiurl={apiurl} range={tw.range}
-                onOpen={() => openChartFor(agent, t)} />
-            );
-          })}
-        </Box>
-      </Panel>
+        </div>
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-2.5 border-b border-line px-4 py-2.5 max-[900px]:px-3">
+            <div className="flex min-w-0 items-center gap-2 text-[13px] font-semibold max-[900px]:w-full">
+              <span className="shrink-0">从</span>
+              <span className="truncate font-mono max-[900px]:hidden">{agentName}</span>
+              <select aria-label="探测源" value={agent} onChange={(e) => pickAgent(e.target.value)} className="hidden h-9 min-w-0 flex-1 rounded-[7px] border border-border bg-card px-2 font-mono max-[900px]:block">
+                {nodes.map((n) => { const c = badCountOf(n.Addr); return <option key={n.Addr} value={n.Addr}>{n.Name}{c ? `（${c} 条异常）` : ''}</option>; })}
+              </select>
+              <span className="shrink-0">出发</span>
+            </div>
+            <span className="text-xs text-muted">{targets.length === rawTargets.length ? `${rawTargets.length} 个目标` : `显示 ${targets.length} / ${rawTargets.length} 个目标`}</span>
+            <div className="flex-1 max-[900px]:hidden" />
+            <label className="flex h-[30px] w-44 items-center gap-2 rounded-[7px] border border-border bg-card px-2 focus-within:ring-2 focus-within:ring-primary/40 max-[900px]:h-9 max-[900px]:flex-1">
+              <Search className="size-3.5 shrink-0 text-muted" />
+              <input value={kw} onChange={(e) => setKw(e.target.value)} placeholder="搜索目标名 / IP" className="min-w-0 flex-1 bg-transparent text-[13px] outline-none! placeholder:text-muted" />
+            </label>
+            <Button aria-pressed={badOnly} onClick={() => setBadOnly((v) => !v)} className={badOnly ? 'border-danger-line bg-danger-soft text-danger hover:bg-danger-soft' : ''}>只看异常</Button>
+            <select aria-label="排序" value={sortBy} onChange={(e) => setSortBy(e.target.value)} className="h-[30px] rounded-[7px] border border-border bg-card px-2 text-[13px] font-medium shadow-card max-[900px]:h-9">
+              <option value="anomaly">异常优先</option>
+              <option value="delay">延迟从高到低</option>
+              <option value="default">配置顺序</option>
+            </select>
+            <Segmented label="显示方式" value={view} onChange={changeView} options={[{ v: 'list', label: '列表' }, { v: 'cards', label: '曲线卡片' }]} />
+          </div>
+          {rows.length === 0 && (
+            <p className="px-4 py-12 text-center text-[13px] text-muted">
+              {rawTargets.length === 0 ? '当前节点没有配置监测目标，请到「系统配置 - 节点管理」中添加' : badOnly && !kw ? `${agentName} 在当前时间范围内没有异常链路` : '没有匹配的目标节点'}
+            </p>
+          )}
+          {rows.length > 0 && view === 'list' && (
+            <div>
+              <div className={cn(GRID, 'h-9 border-b border-line text-xs text-muted')}>
+                <span>目标节点</span><span className="max-[700px]:hidden">地区</span><span>{tw.label}</span>
+                <span className="text-right">平均延迟</span><span className="text-right max-[700px]:hidden">较基线</span><span className="text-right">平均丢包</span>
+              </div>
+              {rows.map((r) => <LinkRow key={`${agent}|${r.t}`} {...r} range={tw.range} onOpen={() => openChartFor(agent, r.t)} />)}
+            </div>
+          )}
+          {rows.length > 0 && view === 'cards' && (
+            <div className="grid grid-cols-[repeat(auto-fill,minmax(min(100%,230px),1fr))] gap-3 p-4 max-[900px]:p-3">
+              {rows.map((r) => <LinkCard key={`${agent}|${r.t}`} {...r} range={tw.range} onOpen={() => openChartFor(agent, r.t)} />)}
+            </div>
+          )}
+        </div>
+      </Card>
       <PingChartDialog chart={chart} onClose={() => setChart(null)} />
-    </>
+    </div>
+  );
+}
+
+const GRID = 'grid w-full grid-cols-[minmax(132px,1.1fr)_76px_minmax(120px,2fr)_84px_70px_70px] items-center gap-3 px-4 max-[700px]:grid-cols-[minmax(0,1.35fr)_minmax(50px,1fr)_66px_54px] max-[700px]:gap-2 max-[700px]:px-3';
+
+function cellView(cell) {
+  if (!cell || !cell.points) return { lvl: 0, tone: 'neutral', delay: '-', loss: '-', rise: '-' };
+  const lvl = delayLevel(cell.avgdelay, cell.loss, cell.baseline);
+  const rise = delayRisePct(cell.avgdelay, cell.baseline);
+  const d = Number(cell.avgdelay) || 0;
+  return {
+    lvl, tone: lvl >= 3 ? 'bad' : lvl >= 2 ? 'warn' : 'ok',
+    delay: `${d < 10 ? d.toFixed(2) : d.toFixed(1)} ms`,
+    loss: `${(Number(cell.loss) || 0).toFixed(1)}%`,
+    rise: rise == null ? '-' : `${rise >= 0 ? '+' : ''}${rise.toFixed(1)}%`,
+    riseBad: rise != null && rise >= 10, lossBad: cell.loss >= 5, lossSome: cell.loss > 0,
+  };
+}
+
+function LinkRow({ t, name, cell, apiurl, range, onOpen }) {
+  const { data, failed } = usePingSeries(apiurl, range);
+  const v = cellView(cell);
+  return (
+    <button type="button" onClick={onOpen} title={t}
+      className={cn(GRID, 'h-10 border-b border-line text-left text-[13px] outline-none last:border-0 hover:bg-accent/60 focus-visible:bg-accent', v.lvl >= 3 && 'bg-danger-soft hover:bg-danger-soft')}>
+      <span className="flex min-w-0 items-center gap-2"><Dot tone={v.tone} /><span className="truncate font-mono text-xs font-semibold">{name}</span></span>
+      <span className="truncate text-secondary max-[700px]:hidden">{cityOf(name)}</span>
+      <Sparkline data={data} failed={failed} />
+      <span className="text-right font-mono text-xs tabular-nums">{v.delay}</span>
+      <span className={cn('text-right font-mono text-xs tabular-nums text-muted max-[700px]:hidden', v.riseBad && 'font-semibold text-warn')}>{v.rise}</span>
+      <span className={cn('text-right font-mono text-xs tabular-nums text-muted', v.lossSome && 'text-warn', v.lossBad && 'font-semibold text-danger')}>{v.loss}</span>
+    </button>
+  );
+}
+
+function LinkCard({ t, name, cell, apiurl, range, onOpen }) {
+  const { data, failed } = usePingSeries(apiurl, range);
+  const [asn, setAsn] = useState(null);
+  useEffect(() => {
+    let alive = true;
+    asnLookup(t).then((info) => alive && setAsn(info));
+    return () => { alive = false; };
+  }, [t]);
+  const v = cellView(cell);
+  return (
+    <button type="button" onClick={onOpen}
+      className={cn('min-w-0 overflow-hidden rounded-[9px] border border-border bg-card text-left outline-none transition-shadow hover:shadow-[0_4px_16px_rgba(20,24,31,.08)] focus-visible:ring-2 focus-visible:ring-primary/40', v.lvl >= 3 && 'border-danger-line')}>
+      <span className="flex items-center gap-2 px-3 pt-2.5"><Dot tone={v.tone} /><span className="min-w-0 flex-1 truncate font-mono text-xs font-semibold">{name}</span><span className="text-xs text-muted">{cityOf(name)}</span></span>
+      <span className="block truncate px-3 pb-1.5 pl-[27px] font-mono text-[11px] text-muted">{t}{asn && asn.asn ? ` · ${asnShort(asn)}` : ''}</span>
+      <Sparkline data={data} failed={failed} area className="h-[62px] justify-center" />
+      <span className="flex justify-between border-t border-line px-3 py-2 font-mono text-xs tabular-nums">
+        <b className="font-semibold">{v.delay}</b>
+        <span className={cn('text-muted', v.lossSome && 'text-warn', v.lossBad && 'font-semibold text-danger')}>丢包 {v.loss}</span>
+      </span>
+    </button>
   );
 }

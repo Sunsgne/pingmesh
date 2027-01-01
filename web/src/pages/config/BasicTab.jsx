@@ -1,9 +1,9 @@
 import { useRef } from 'react';
 import { Box } from '@mui/material';
+import ZenlenetMark from '../../components/ZenlenetMark';
 import { palette } from '../../theme';
 import { Btn, Field, Hint, Input, SwBlock, gridCols } from './ui';
 
-const DEFAULT_LOGO = 'assets/img/logo.png';
 const full = { gridColumn: '1 / -1' };
 
 export default function BasicTab({ form, setF, toast }) {
@@ -40,7 +40,7 @@ export default function BasicTab({ form, setF, toast }) {
       <Field sx={full} label="Logo 图片">
         <Box sx={{ display: 'flex', alignItems: 'center', gap: '14px' }}>
           <Box sx={{ width: 46, height: 46, border: `1px solid ${palette.border}`, borderRadius: '10px', overflow: 'hidden', background: palette.primarySoft, flex: 'none', display: 'flex', alignItems: 'center', justifyContent: 'center' }}>
-            <img src={logo || DEFAULT_LOGO} alt="logo" style={{ maxWidth: '100%', maxHeight: '100%', display: 'block' }} />
+            {logo ? <img src={logo} alt="logo" style={{ maxWidth: '100%', maxHeight: '100%', display: 'block' }} /> : <Box sx={{ color: palette.primary }}><ZenlenetMark width={34} /></Box>}
           </Box>
           <input ref={fileRef} type="file" accept="image/*" style={{ display: 'none' }} onChange={onFile} data-testid="brand-logo-file" />
           <Btn sm onClick={() => fileRef.current && fileRef.current.click()}>选择图片</Btn>

@@ -2,6 +2,7 @@ import { readdirSync } from 'node:fs';
 import { resolve } from 'node:path';
 import { defineConfig } from 'vite';
 import react from '@vitejs/plugin-react';
+import tailwindcss from '@tailwindcss/vite';
 
 const pagesDir = resolve(__dirname, 'pages');
 const input = Object.fromEntries(
@@ -21,10 +22,10 @@ const mobileHead = {
       .replace(
         '</head>',
         [
-          '<meta name="theme-color" content="#0f172a">',
+          '<meta name="theme-color" content="#ffffff">',
           '<meta name="mobile-web-app-capable" content="yes">',
           '<meta name="apple-mobile-web-app-capable" content="yes">',
-          '<meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">',
+          '<meta name="apple-mobile-web-app-status-bar-style" content="default">',
           '<meta name="format-detection" content="telephone=no">',
           '</head>',
         ].join('\n'),
@@ -37,7 +38,7 @@ export default defineConfig({
   root: pagesDir,
   base: '/',
   publicDir: false,
-  plugins: [react(), mobileHead],
+  plugins: [react(), tailwindcss(), mobileHead],
   build: {
     outDir: resolve(__dirname, '../html'),
     emptyOutDir: false,

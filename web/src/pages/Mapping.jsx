@@ -106,7 +106,7 @@ function mapOption(data, activeLine) {
       itemStyle: { areaColor: '#eef2f7', borderColor: '#ffffff', borderWidth: 0.8 },
       emphasis: {
         label: { show: true, color: '#0f172a', fontWeight: 'bold', fontSize: 11 },
-        itemStyle: { areaColor: '#c7d2fe' },
+        itemStyle: { areaColor: '#bbdfca' },
       },
       select: { disabled: true },
       data: seriesData,

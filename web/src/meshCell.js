@@ -9,11 +9,11 @@ export const METRIC_DRIFT = 'drift';
 
 // 柔和的 NOC 热力色阶（浅底深字），0=健康 → 4=严重
 const HEAT = [
-  { bg: '#e8f8f0', fg: '#0f766e' },
-  { bg: '#d1fae5', fg: '#047857' },
-  { bg: '#fef3c7', fg: '#92400e' },
+  { bg: '#eaf6ef', fg: '#1d5c3a' },
+  { bg: '#d5ecde', fg: '#1d5c3a' },
+  { bg: '#fdf0cf', fg: '#8a4b08' },
   { bg: '#fed7aa', fg: '#9a3412' },
-  { bg: '#fecaca', fg: '#991b1b' },
+  { bg: '#f9cdd2', fg: '#a11427' },
 ];
 
 // 配色统一遵循“相对各自基线的波动”规则（与旧版 delayLevel 完全一致）:

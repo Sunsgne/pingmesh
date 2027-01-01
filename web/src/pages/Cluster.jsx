@@ -256,7 +256,7 @@ function ClusterAdmin({ config }) {
         bodySx={{ p: { xs: '14px', md: 2.25 } }}>
         {showBanner && (
           <Box sx={{
-            background: `linear-gradient(90deg, ${palette.yellowSoft}, #fff)`, border: '1px solid #fde68a', color: '#92400e',
+            background: palette.yellowSoft, border: '1px solid #fde68a', color: '#92400e',
             borderRadius: '10px', p: '11px 14px', fontSize: 13, mb: 2, '& b': { color: '#b45309' },
           }}>
             提示：当前节点不是代理主节点，建议在 <b>{actingNode ? actingNode.name : res.acting}</b> ({res.acting}) 上修改配置，以确保改动以最高优先级在全网生效。

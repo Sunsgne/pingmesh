@@ -107,7 +107,7 @@ function buildNodeGraph(model, st, state, data, lns, baseSize, baseLine) {
   const showLabel = cnt <= 60;
 
   const idx = {};
-  const colors = ['#6366f1', '#10b981', '#f43f5e'];
+  const colors = ['#00873a', '#10b981', '#f43f5e'];
   Object.keys(nodes).forEach((addr) => {
     if (!vis[addr]) return;
     const n = nodes[addr];
@@ -207,7 +207,7 @@ function buildGroupGraph(model, st, state, data, lns, baseSize, baseLine) {
       _sub: '成员 ' + e.count + ' 个(探测节点 ' + e.probes + ')' +
         (ge[innerKey] ? '<br>组内链路 ' + ge[innerKey].total + ' 条' + (innerBad ? '，<b style="color:#fb7185">异常 ' + innerBad + ' 条</b>' : '') : '') +
         (e.badNodes ? '<br><b style="color:#fb7185">不可达节点 ' + e.badNodes + ' 个</b>' : '') +
-        '<br><span style="color:#a5b4fc">点击下钻查看本组节点</span>',
+        '<br><span style="color:#9fdcb8">点击下钻查看本组节点</span>',
       itemStyle: {
         color: bad ? '#f43f5e' : '#0ea5e9',
         borderColor: '#fff', borderWidth: 3,
@@ -283,7 +283,7 @@ function tooltipFormatter(p) {
   }
   let html = '<b>' + esc(p.data._tipName || p.name) + '</b><br>' + (p.data._sub || '');
   const info = asnCached(p.data._addr || '');
-  if (info) html += '<br><span style="color:#a5b4fc">' + esc(asnShort(info)) + '</span>';
+  if (info) html += '<br><span style="color:#9fdcb8">' + esc(asnShort(info)) + '</span>';
   return html;
 }
 
@@ -306,7 +306,7 @@ export function baseOption() {
       circular: { rotateLabel: false },
       scaleLimit: { min: 0.4, max: 5 },
       categories: [
-        { name: '探测节点', itemStyle: { color: '#6366f1' } },
+        { name: '探测节点', itemStyle: { color: '#00873a' } },
         { name: '被测目标', itemStyle: { color: '#10b981' } },
         { name: '异常', itemStyle: { color: '#f43f5e' } },
         { name: '分组', itemStyle: { color: '#0ea5e9' } },

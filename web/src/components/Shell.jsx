@@ -1,38 +1,45 @@
-import { useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useState } from 'react';
+import { createPortal } from 'react-dom';
 import {
-  AppBar, Avatar, Box, Button, ButtonBase, Dialog, DialogActions, DialogContent, DialogTitle, Drawer, IconButton,
-  List, ListItemButton, ListItemIcon, ListItemText, Menu, MenuItem, Stack, TextField, Toolbar, Tooltip, Typography, useMediaQuery,
+  Button, Dialog, DialogActions, DialogContent, DialogTitle, Drawer, IconButton, Stack, TextField, Box, Tooltip, useMediaQuery,
 } from '@mui/material';
-import { keyframes } from '@mui/system';
-import ChevronLeftIcon from '@mui/icons-material/ChevronLeft';
-import ChevronRightIcon from '@mui/icons-material/ChevronRight';
 import CloseIcon from '@mui/icons-material/Close';
-import MenuIcon from '@mui/icons-material/Menu';
+import { ChevronsUpDown, KeyRound, LogOut, Menu as MenuIcon, PanelLeftClose, PanelLeftOpen, Search } from 'lucide-react';
 import { NAV_ICONS } from './icons';
 import { useToast } from './Feedback';
+import CommandPalette from './CommandPalette';
+import ZenlenetMark from './ZenlenetMark';
+import { Button as UiButton } from './shadcn/button';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './shadcn/dropdown-menu';
+import { Dot, Kbd, Tag } from './shadcn/primitives';
+import { cn } from '../lib/utils';
 import { getJSON, loadPref, postForm, savePref } from '../api';
-import { mono, palette } from '../theme';
+import { palette } from '../theme';
 
-const DRAWER = 232;
-const RAIL = 72;
-const fadeIn = keyframes`from{opacity:0;transform:translateY(4px)}to{opacity:1;transform:none}`;
-const pulseDot = keyframes`0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55)}60%{box-shadow:0 0 0 6px rgba(239,68,68,0)}`;
-
-const NAV = [
+export const NAV = [
   { group: '监控' },
-  { id: 'index', href: '/index.html', title: '概览', icon: 'dashboard' },
-  { id: 'pingmesh', href: '/pingmesh.html', title: 'Pingmesh', icon: 'mesh' },
+  { id: 'index', href: '/index.html', title: '概览', icon: 'dashboard', tab: '概览' },
+  { id: 'pingmesh', href: '/pingmesh.html', title: 'Pingmesh', icon: 'mesh', tab: '矩阵' },
   { id: 'reverse', href: '/reverse.html', title: '反向 Ping', icon: 'reverse' },
-  { id: 'topology', href: '/topology.html', title: '网络拓扑', icon: 'topo' },
+  { id: 'topology', href: '/topology.html', title: '网络拓扑', icon: 'topo', tab: '拓扑' },
   { id: 'mapping', href: '/mapping.html', title: '全球延迟', icon: 'map' },
   { group: '运维' },
   { id: 'tools', href: '/tools.html', title: '检测工具', icon: 'tools' },
-  { id: 'alerts', href: '/alerts.html', title: '报警记录', icon: 'alert' },
+  { id: 'alerts', href: '/alerts.html', title: '报警记录', icon: 'alert', tab: '报警' },
   { group: '管理', admin: true },
   { id: 'cluster', href: '/cluster.html', title: '集群容灾', icon: 'cluster', admin: true },
   { id: 'config', href: '/config.html', title: '系统配置', icon: 'config', admin: true },
   { id: 'users', href: '/users.html', title: '用户管理', icon: 'users', admin: true },
 ];
+
+const SlotCtx = createContext(null);
+/** 把页面级控件(时间范围等)放进顶栏右侧; 窄屏顶栏放不下, 原地渲染 */
+export function Topbar({ children }) {
+  const el = useContext(SlotCtx);
+  const wide = useMediaQuery('(min-width:1180px)');
+  if (!wide) return <div className="mb-3 flex flex-wrap items-center gap-2">{children}</div>;
+  return el ? createPortal(children, el) : null;
+}
 
 function PasswordDialog({ open, onClose }) {
   const toast = useToast();
@@ -76,86 +83,103 @@ function PasswordDialog({ open, onClose }) {
   );
 }
 
-function Sidebar({ page, isAdmin, cfg, onNavigate, onRoute, collapsed = false, onToggle }) {
-  const brand = cfg.Brand || {};
-  const name = brand.Name || 'ZENLENET';
-  const slogan = brand.Slogan || 'PingMesh 网络质量监控';
-  const hideMapping = cfg.Base && cfg.Base.Chinamap === 0;
-  const handleLink = (e, href) => {
-    if (onRoute && !e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey && e.button === 0) {
-      e.preventDefault();
-      onNavigate && onNavigate();
-      onRoute(href);
-      return;
-    }
-    onNavigate && onNavigate();
+function UserMenu({ user, collapsed, onPassword }) {
+  const logout = () => {
+    fetch('/api/logout.json', { credentials: 'same-origin' }).finally(() => { window.location.href = '/login.html'; });
   };
   return (
-    <Box sx={{ height: '100%', display: 'flex', flexDirection: 'column', bgcolor: palette.sidebarBg, boxShadow: 'inset -1px 0 0 rgba(255,255,255,.03)' }}>
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, px: collapsed ? 0 : 2.5, pt: 2.5, pb: 2, color: '#fff', justifyContent: collapsed ? 'center' : 'flex-start' }}>
-        <Box sx={{ width: 36, height: 36, borderRadius: '10px', overflow: 'hidden', flex: 'none', boxShadow: '0 4px 12px rgba(99,102,241,.4)', background: 'linear-gradient(135deg, #6366f1, #8b5cf6)' }}>
-          <Box component="img" src={brand.Logo || '/assets/img/logo.png'} alt="logo" sx={{ width: '100%', height: '100%', display: 'block' }} />
-        </Box>
-        {!collapsed && (
-          <Box sx={{ minWidth: 0 }}>
-            <Typography noWrap sx={{ fontSize: 17, fontWeight: 700, letterSpacing: '.2px', lineHeight: 1.25 }}>{name}</Typography>
-            <Typography sx={{ fontSize: 11, color: palette.sidebarText, lineHeight: 1.35 }}>{slogan}</Typography>
-          </Box>
-        )}
-      </Box>
-      <Box component="nav" sx={{ flex: 1, px: collapsed ? 1.25 : 1.5, py: 1, overflowY: 'auto', overflowX: 'hidden', scrollbarWidth: 'thin' }}>
-        <List disablePadding>
-          {NAV.filter((n) => (isAdmin || !n.admin) && !(hideMapping && n.id === 'mapping')).map((n) => (n.group ? (
-            collapsed
-              ? <Box key={n.group} sx={{ height: '1px', bgcolor: '#1e293b', mx: 1, my: 1.5 }} />
-              : <Typography key={n.group} sx={{ fontSize: 11, lineHeight: 1.2, letterSpacing: '.12em', color: '#475569', px: 1.25, pt: 2, pb: 0.75 }}>{n.group}</Typography>
-          ) : (
-            <Tooltip key={n.id} title={collapsed ? n.title : ''} placement="right" arrow disableInteractive>
-            <ListItemButton component="a" href={n.href} selected={n.id === page} onClick={(e) => handleLink(e, n.href)} aria-label={n.title}
-              sx={{
-                borderRadius: '8px', my: '2px', px: 1.25, py: '9px', gap: 1.25, color: palette.sidebarText, fontSize: 13.5,
-                justifyContent: collapsed ? 'center' : 'flex-start',
-                '&.Mui-focusVisible': { outline: `2px solid ${palette.primary2}`, outlineOffset: '1px' },
-                transition: 'background .15s, color .15s',
-                '&:hover': { bgcolor: 'rgba(255,255,255,.06)', color: '#e2e8f0' },
-                '&.Mui-selected, &.Mui-selected:hover': { bgcolor: palette.primary, color: '#fff', boxShadow: '0 4px 12px rgba(79,70,229,.35)' },
-              }}>
-              <ListItemIcon sx={{ minWidth: 0, color: 'inherit', '& svg': { width: 17, height: 17 } }}>{NAV_ICONS[n.icon]}</ListItemIcon>
-              {!collapsed && <ListItemText primary={n.title} primaryTypographyProps={{ fontSize: 13.5, lineHeight: '17px', noWrap: true }} sx={{ my: 0 }} />}
-            </ListItemButton>
-            </Tooltip>
-          )))}
-        </List>
-      </Box>
-      <Box sx={{ px: collapsed ? 0 : 2.5, py: 1.25, borderTop: '1px solid #1e293b', color: '#475569', fontSize: 11.5, display: 'flex', alignItems: 'center', gap: 1, justifyContent: collapsed ? 'center' : 'space-between' }}>
-        {!collapsed && <Box component="span" sx={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{name} PingMesh v{cfg.Ver}</Box>}
-        {onToggle && (
-          <Tooltip title={collapsed ? '展开侧栏' : '收起侧栏'} placement="right">
-            <IconButton size="small" onClick={onToggle} aria-label={collapsed ? '展开侧栏' : '收起侧栏'}
-              sx={{ color: palette.sidebarText, '&:hover': { color: '#e2e8f0', bgcolor: 'rgba(255,255,255,.06)' } }}>
-              {collapsed ? <ChevronRightIcon fontSize="small" /> : <ChevronLeftIcon fontSize="small" />}
-            </IconButton>
+    <DropdownMenu modal={false}>
+      <DropdownMenuTrigger asChild>
+        <button type="button" aria-label={`账户：${user.username}`}
+          className={cn('flex w-full items-center gap-2.5 rounded-md p-2 text-left outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40', collapsed && 'justify-center')}>
+          <span className="grid size-[26px] shrink-0 place-items-center rounded-full bg-primary text-xs font-semibold text-white">{(user.username || '?').substring(0, 1).toUpperCase()}</span>
+          {!collapsed && (
+            <>
+              <span className="min-w-0 flex-1">
+                <span className="block truncate text-[13px] leading-tight">{user.username}</span>
+                <span className="block text-[11.5px] leading-tight text-muted">{user.role === 'admin' ? '管理员' : '只读用户'}</span>
+              </span>
+              <ChevronsUpDown className="size-3.5 text-muted" />
+            </>
+          )}
+        </button>
+      </DropdownMenuTrigger>
+      <DropdownMenuContent side="top" align="start">
+        <DropdownMenuItem onSelect={onPassword}><KeyRound />修改密码</DropdownMenuItem>
+        <DropdownMenuItem onSelect={logout} className="text-danger"><LogOut />退出登录</DropdownMenuItem>
+      </DropdownMenuContent>
+    </DropdownMenu>
+  );
+}
+
+function Sidebar({ page, items, cfg, user, badCount, collapsed = false, onLink, onToggle, onSearch, onPassword }) {
+  const brand = cfg.Brand || {};
+  const name = brand.Name || 'ZENLENET';
+  const mac = /Mac|iPhone|iPad/.test(navigator.platform || '');
+  return (
+    <div className="flex h-full flex-col bg-sidebar px-2.5 pb-2 pt-3.5 text-foreground">
+      <div className={cn('flex items-center gap-2 px-1.5 pb-3.5', collapsed && 'justify-center px-0')}>
+        {brand.Logo
+          ? <img src={brand.Logo} alt="" className="size-7 shrink-0 rounded-md" />
+          : <span className="shrink-0 text-primary"><ZenlenetMark width={collapsed ? 32 : 30} /></span>}
+        {!collapsed && <span className="min-w-0 truncate text-[13px] font-semibold">{name} <span className="font-normal text-muted">PingMesh</span></span>}
+      </div>
+      <button type="button" onClick={onSearch} aria-label="搜索或跳转"
+        className={cn('mb-1 flex h-8 items-center gap-2 rounded-[7px] border border-border bg-card px-2 text-[13px] text-muted shadow-card outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40', collapsed && 'justify-center')}>
+        <Search className="size-3.5" />
+        {!collapsed && <><span className="flex-1 text-left">搜索或跳转</span><Kbd>{mac ? '⌘K' : 'Ctrl K'}</Kbd></>}
+      </button>
+      <nav className="min-h-0 flex-1 overflow-y-auto overflow-x-hidden">
+        {items.map((n) => (n.group ? (
+          collapsed
+            ? <div key={n.group} className="mx-2 my-2.5 h-px bg-border" />
+            : <div key={n.group} className="px-2 pb-1 pt-3 text-[11px] text-muted">{n.group}</div>
+        ) : (
+          <Tooltip key={n.id} title={collapsed ? n.title : ''} placement="right" arrow disableInteractive>
+            <a href={n.href} onClick={(e) => onLink(e, n.href)} aria-label={n.title} aria-current={n.id === page ? 'page' : undefined}
+              className={cn(
+                'my-px flex h-[31px] items-center gap-2.5 rounded-md px-2 text-[13px] outline-none transition-colors focus-visible:ring-2 focus-visible:ring-primary/40 max-[900px]:h-10 [&_svg]:size-4 [&_svg]:shrink-0',
+                collapsed && 'justify-center',
+                n.id === page ? 'bg-accent font-medium text-foreground! [&_svg]:text-primary' : 'text-secondary! hover:bg-accent/70 hover:text-foreground!',
+              )}>
+              {NAV_ICONS[n.icon]}
+              {!collapsed && <span className="flex-1 truncate">{n.title}</span>}
+              {!collapsed && n.id === 'alerts' && badCount > 0 && <Tag tone="bad">{badCount}</Tag>}
+            </a>
           </Tooltip>
-        )}
-      </Box>
-    </Box>
+        )))}
+      </nav>
+      <div className="border-t border-border pt-2">
+        <UserMenu user={user} collapsed={collapsed} onPassword={onPassword} />
+        <div className={cn('flex items-center px-2 text-[11px] text-muted', collapsed ? 'justify-center' : 'justify-between')}>
+          {!collapsed && <span>v{cfg.Ver}</span>}
+          {onToggle && (
+            <UiButton variant="ghost" size="icon" className="size-7" onClick={onToggle} aria-label={collapsed ? '展开侧栏' : '收起侧栏'} title={collapsed ? '展开侧栏' : '收起侧栏'}>
+              {collapsed ? <PanelLeftOpen /> : <PanelLeftClose />}
+            </UiButton>
+          )}
+        </div>
+      </div>
+    </div>
   );
 }
 
 export default function Shell({ page, title, user, config, onRoute, children }) {
   const compact = useMediaQuery('(max-width:900px)');
   const [navOpen, setNavOpen] = useState(false);
-  const [menu, setMenu] = useState(null);
   const [pwOpen, setPwOpen] = useState(false);
+  const [cmdOpen, setCmdOpen] = useState(false);
+  const [slot, setSlot] = useState(null);
   const [collapsed, setCollapsed] = useState(() => loadPref('sp-nav-collapsed', false) === true);
   const [health, setHealth] = useState(null);
   const isAdmin = user.role === 'admin';
   const rail = !compact && collapsed;
-  const navW = rail ? RAIL : DRAWER;
   const toggleRail = () => setCollapsed((c) => { savePref('sp-nav-collapsed', !c); return !c; });
+  const hideMapping = config.Base && config.Base.Chinamap === 0;
+  const items = NAV.filter((n) => (isAdmin || !n.admin) && !(hideMapping && n.id === 'mapping'));
   const syncTime = config.Mode && config.Mode.Type === 'cloud' ? `云端配置 · 最后同步 ${config.Mode.LastSuccTime || '-'}` : '';
 
-  // 顶栏全局健康状态指示器：每 30 秒轻量拉取全网诊断快照（页面切后台时暂停）
+  // 全局健康状态: 每 30 秒轻量拉取全网诊断快照（页面切后台时暂停）
   useEffect(() => {
     let alive = true;
     const poll = () => {
@@ -169,122 +193,83 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
     return () => { alive = false; clearInterval(t); };
   }, []);
 
-  const healthBad = health && (health.bad_cells > 0 || (health.unreachable_probes || []).length > 0);
+  useEffect(() => {
+    const onKey = (e) => {
+      if ((e.metaKey || e.ctrlKey) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdOpen((v) => !v);
+      }
+    };
+    window.addEventListener('keydown', onKey);
+    return () => window.removeEventListener('keydown', onKey);
+  }, []);
+
+  const healthBad = !!health && (health.bad_cells > 0 || (health.unreachable_probes || []).length > 0);
   const healthCount = health ? ((health.suspects || []).length || health.bad_cells || (health.unreachable_probes || []).length) : 0;
-  const healthTip = !health
-    ? '正在获取全网健康状态'
-    : healthBad
-      ? `${health.headline || '检测到网络异常'}（异常链路 ${health.bad_cells}/${health.total_cells}）· 点击进入矩阵定位`
-      : `全网正常（${health.total_cells} 条监测链路）· 点击查看 Pingmesh 矩阵`;
-  const goHealth = () => {
-    const href = healthBad ? '/pingmesh.html' : '/pingmesh.html';
-    if (onRoute) onRoute(href);
-    else window.location.href = href;
+  const healthTip = healthBad
+    ? `${health.headline || '检测到网络异常'}（异常链路 ${health.bad_cells}/${health.total_cells}）· 点击进入矩阵定位`
+    : health ? `全网正常（${health.total_cells} 条监测链路）· 点击查看 Pingmesh 矩阵` : '';
+  const onLink = (e, href) => {
+    setNavOpen(false);
+    if (e.metaKey || e.ctrlKey || e.shiftKey || e.altKey || e.button !== 0) return;
+    e.preventDefault();
+    onRoute(href);
   };
 
-  const logout = () => {
-    fetch('/api/logout.json', { credentials: 'same-origin' }).finally(() => { window.location.href = '/login.html'; });
-  };
+  const sidebar = (
+    <Sidebar page={page} items={items} cfg={config} user={user} badCount={healthBad ? healthCount : 0} collapsed={rail} onLink={onLink}
+      onToggle={compact ? null : toggleRail} onSearch={() => { setNavOpen(false); setCmdOpen(true); }} onPassword={() => { setNavOpen(false); setPwOpen(true); }} />
+  );
 
   return (
-    <Box sx={{ display: 'flex', minHeight: '100vh' }}>
-      <Drawer variant={compact ? 'temporary' : 'permanent'} open={compact ? navOpen : true} onClose={() => setNavOpen(false)}
-        sx={{
-          width: compact ? 0 : navW, flexShrink: 0, transition: 'width .2s ease',
-          '& .MuiDrawer-paper': { width: compact ? DRAWER : navW, border: 'none', borderRadius: 0, bgcolor: palette.sidebarBg, overflowX: 'hidden', transition: 'width .2s ease', paddingTop: 'env(safe-area-inset-top)', paddingBottom: 'env(safe-area-inset-bottom)', paddingLeft: 'env(safe-area-inset-left)' },
-        }}>
-        <Sidebar page={page} isAdmin={isAdmin} cfg={config} onNavigate={() => setNavOpen(false)} onRoute={onRoute} collapsed={rail} onToggle={compact ? null : toggleRail} />
-      </Drawer>
-      <Box sx={{ flex: 1, minWidth: 0, display: 'flex', flexDirection: 'column' }}>
-        <AppBar position="sticky" elevation={0} color="inherit" sx={{
-          bgcolor: 'rgba(255,255,255,.82)', backdropFilter: 'saturate(180%) blur(12px)', WebkitBackdropFilter: 'saturate(180%) blur(12px)',
-          borderRadius: 0, boxShadow: `0 1px 0 0 ${palette.border}`, pt: 'env(safe-area-inset-top)',
-          '&::after': { content: '""', position: 'absolute', left: 0, right: 0, bottom: -1, height: 2, opacity: 0.9, background: `linear-gradient(90deg, ${palette.primary}, #8b5cf6, #ec4899)` },
-        }}>
-          <Toolbar disableGutters sx={{
-            minHeight: `${compact ? 56 : 60}px !important`, gap: compact ? 1 : 1.75,
-            pl: compact ? 'calc(12px + env(safe-area-inset-left))' : 'calc(24px + env(safe-area-inset-left))',
-            pr: compact ? 'calc(12px + env(safe-area-inset-right))' : 'calc(24px + env(safe-area-inset-right))',
-          }}>
-            {compact && (
-              <IconButton size="small" onClick={() => setNavOpen(true)} aria-label="菜单"
-                sx={{ border: `1px solid ${palette.border}`, borderRadius: '8px', bgcolor: '#fff', p: '5px 7px', '& svg': { fontSize: 18 } }}>
-                <MenuIcon />
-              </IconButton>
-            )}
-            <Typography component="div" sx={{ fontSize: compact ? 15 : 16, fontWeight: 600, whiteSpace: 'nowrap' }}>{title}</Typography>
-            <Box sx={{ flex: 1 }} />
-            {!compact && syncTime && <Typography sx={{ color: palette.text3, fontSize: 12 }}>{syncTime}</Typography>}
-            {health && (
-              <Tooltip title={healthTip} arrow>
-                <ButtonBase onClick={goHealth} aria-label="全网健康状态" sx={{
-                  display: 'inline-flex', alignItems: 'center', gap: 0.75, borderRadius: 999,
-                  px: compact ? 1.1 : 1.5, py: '5px', fontSize: 12, fontWeight: 700, whiteSpace: 'nowrap',
-                  border: `1px solid ${healthBad ? '#fecaca' : '#bbf7d0'}`,
-                  bgcolor: healthBad ? '#fef2f2' : '#ecfdf5',
-                  color: healthBad ? '#b91c1c' : '#047857',
-                  transition: 'all .15s',
-                  '&:hover': { filter: 'brightness(0.97)' },
-                }}>
-                  <Box component="span" sx={{
-                    width: 8, height: 8, borderRadius: '50%', flex: 'none',
-                    bgcolor: healthBad ? '#ef4444' : '#10b981',
-                    animation: healthBad ? `${pulseDot} 1.6s infinite` : 'none',
-                  }} />
-                  {healthBad
-                    ? (compact ? `${healthCount} 故障` : `${healthCount} 处故障 · 定位`)
-                    : (compact ? '正常' : '全网正常')}
-                </ButtonBase>
-              </Tooltip>
-            )}
-            <Box title="当前节点" sx={{
-              display: { xs: 'none', sm: 'inline-flex' }, alignItems: 'center', gap: 0.75, bgcolor: palette.primarySoft, color: palette.primary,
-              borderRadius: 999, px: 1.5, py: '5px', fontSize: 12.5, fontWeight: 600, whiteSpace: 'nowrap', maxWidth: compact ? 160 : 'none', overflow: 'hidden',
-            }}>
-              ●&nbsp;{config.Name} <Box component="span" sx={{ fontFamily: mono, fontWeight: 400 }}>{config.Addr}</Box>
-            </Box>
-            <ButtonBase onClick={(e) => setMenu(e.currentTarget)} sx={{
-              gap: 1, px: compact ? 0.5 : 1.25, py: 0.75, borderRadius: '8px', border: compact ? 'none' : `1px solid ${palette.border}`, bgcolor: compact ? 'transparent' : '#fff',
-              '&:hover': { bgcolor: palette.bg },
-            }}>
-              <Avatar sx={{ width: 26, height: 26, fontSize: 12, fontWeight: 700, background: 'linear-gradient(135deg, #6366f1, #ec4899)' }}>
-                {(user.username || '?').substring(0, 1).toUpperCase()}
-              </Avatar>
-              {!compact && (
-                <Box sx={{ textAlign: 'left' }}>
-                  <Typography sx={{ fontSize: 13, fontWeight: 600, lineHeight: 1.3 }}>{user.username}</Typography>
-                  <Typography sx={{ fontSize: 11, color: palette.text3, lineHeight: 1.3 }}>{isAdmin ? '管理员' : '只读用户'}</Typography>
-                </Box>
+    <SlotCtx.Provider value={slot}>
+      <div className="flex min-h-dvh bg-background text-foreground">
+        {compact ? (
+          <Drawer open={navOpen} onClose={() => setNavOpen(false)}
+            PaperProps={{ sx: { width: 256, borderRadius: 0, pt: 'env(safe-area-inset-top)', pb: 'env(safe-area-inset-bottom)', pl: 'env(safe-area-inset-left)' } }}>
+            {sidebar}
+          </Drawer>
+        ) : (
+          <aside className={cn('sticky top-0 h-dvh shrink-0 border-r border-border transition-[width] duration-200', rail ? 'w-16' : 'w-[216px]')}>{sidebar}</aside>
+        )}
+        <div className="flex min-w-0 flex-1 flex-col">
+          <header className="sticky top-0 z-[1100] border-b border-border bg-card pt-[env(safe-area-inset-top)]">
+            <div className="flex min-h-[50px] items-center gap-3 pl-[max(20px,env(safe-area-inset-left))] pr-[max(20px,env(safe-area-inset-right))] max-[900px]:gap-1.5 max-[900px]:px-3">
+              {compact && <UiButton variant="ghost" size="icon" className="size-9" onClick={() => setNavOpen(true)} aria-label="菜单"><MenuIcon /></UiButton>}
+              <h1 className="truncate text-sm font-semibold">{title}</h1>
+              {health && (
+                <button type="button" title={healthTip} aria-label="全网健康状态" onClick={() => onRoute('/pingmesh.html')}
+                  className="rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
+                  <Tag tone={healthBad ? 'bad' : 'ok'} className="py-1"><Dot tone={healthBad ? 'bad' : 'ok'} />{healthBad ? `${healthCount} 处故障` : '全网正常'}</Tag>
+                </button>
               )}
-            </ButtonBase>
-            <Menu anchorEl={menu} open={!!menu} onClose={() => setMenu(null)}
-              anchorOrigin={{ vertical: 'bottom', horizontal: 'right' }} transformOrigin={{ vertical: 'top', horizontal: 'right' }}
-              slotProps={{ paper: { sx: { mt: 0.75, minWidth: 170, borderRadius: '10px', border: `1px solid ${palette.border}` } } }}>
-              <MenuItem sx={{ fontSize: 13, color: palette.text2 }} onClick={() => { setMenu(null); setPwOpen(true); }}>修改密码</MenuItem>
-              <MenuItem sx={{ fontSize: 13, color: palette.red }} onClick={logout}>退出登录</MenuItem>
-            </Menu>
-          </Toolbar>
-        </AppBar>
-        <Box component="main" sx={{
-          pt: 'clamp(14px, 1.8vw, 28px)',
-          pr: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-right))',
-          pb: 'calc(clamp(14px, 1.8vw, 28px) + env(safe-area-inset-bottom))',
-          pl: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-left))',
-          flex: 1, minWidth: 0,
-        }}>
-          <Box sx={{ animation: `${fadeIn} .22s ease-out`, '@media (prefers-reduced-motion: reduce)': { animation: 'none' } }}>{children}</Box>
-        </Box>
-        <Box sx={{
-          pt: 0, pb: 'calc(18px + env(safe-area-inset-bottom))',
-          pr: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-right))',
-          pl: 'max(clamp(14px, 1.8vw, 28px), env(safe-area-inset-left))',
-          color: palette.text3, fontSize: 12, display: 'flex', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap', width: '100%',
-        }}>
-          <span>&copy; 2026 ZENLENET PingMesh · Apache-2.0</span>
-          <span>当前节点: {config.Name} ({config.Addr})</span>
-        </Box>
-      </Box>
+              {!compact && syncTime && <span className="truncate text-xs text-muted">{syncTime}</span>}
+              <div ref={setSlot} className="ml-auto flex min-w-0 items-center justify-end gap-2" />
+              {compact && <UiButton variant="ghost" size="icon" className="size-9" onClick={() => setCmdOpen(true)} aria-label="搜索或跳转"><Search /></UiButton>}
+            </div>
+          </header>
+          <main className="min-w-0 flex-1 bg-background pb-5 pl-[max(20px,env(safe-area-inset-left))] pr-[max(20px,env(safe-area-inset-right))] pt-[18px] max-[900px]:px-3 max-[900px]:pt-3.5">
+            {children}
+          </main>
+          <footer className={cn('flex flex-wrap justify-between gap-x-4 gap-y-1 px-5 pb-4 text-xs text-muted max-[900px]:px-3', compact && 'pb-[calc(76px+env(safe-area-inset-bottom))]')}>
+            <span>&copy; 2026 ZENLENET PingMesh · Apache-2.0</span>
+            <span>当前节点: {config.Name} ({config.Addr})</span>
+          </footer>
+        </div>
+        {compact && (
+          <nav aria-label="主导航" className="fixed inset-x-0 bottom-0 z-[1100] grid grid-cols-4 border-t border-border bg-card pb-[env(safe-area-inset-bottom)]">
+            {items.filter((n) => n.tab).map((n) => (
+              <a key={n.id} href={n.href} onClick={(e) => onLink(e, n.href)} aria-current={n.id === page ? 'page' : undefined}
+                className={cn('relative flex h-[58px] flex-col items-center justify-center gap-1 text-[11px] [&_svg]:size-5', n.id === page ? 'text-primary!' : 'text-muted!')}>
+                {NAV_ICONS[n.icon]}{n.tab}
+                {n.id === 'alerts' && healthBad && <Dot tone="bad" className="absolute left-[calc(50%+9px)] top-2" />}
+              </a>
+            ))}
+          </nav>
+        )}
+      </div>
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} config={config} pages={items.filter((n) => n.id)} onRoute={onRoute} />
       <PasswordDialog open={pwOpen} onClose={() => setPwOpen(false)} />
-    </Box>
+    </SlotCtx.Provider>
   );
 }

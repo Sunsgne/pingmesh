@@ -2,7 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react';
 import { Box, Button, Checkbox, Chip, Stack, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
 import { Badge, EmptyState, Panel, Spinner } from '../components/ui';
 import { cardGrid, PingCard } from '../components/PingCard';
-import { TimeToolbar, useTimeWindow } from '../components/TimeFilter';
+import { TopbarTime, useTimeWindow } from '../components/TimeFilter';
 import PingChartDialog from '../components/PingChartDialog';
 import { delayLevel, fmtMs, getJSON, meshQueryString, nodeBase, nodeName, sourceNodes } from '../api';
 import { mono, palette } from '../theme';
@@ -117,8 +117,9 @@ export default function Reverse({ config: rootCfg }) {
 
   return (
     <>
+      <TopbarTime tw={tw} />
       <Panel
-        title="反向 Ping 监控"
+        title="反向 Ping"
         sub="选择一个目标节点，查看各地探测节点到该目标的网络质量（其他节点 → 所选目标）"
         actions={(
           <>
@@ -127,14 +128,13 @@ export default function Reverse({ config: rootCfg }) {
           </>
         )}
       >
-        <TimeToolbar tw={tw} />
         <Stack direction="row" flexWrap="wrap" gap={1} sx={{ mb: 1.75, '@media (max-width:900px)': { gap: '6px' } }}>
           {nodes.map((n) => {
             const active = n.Addr === target;
             return (
               <Chip key={n.Addr} label={n.Name} clickable onClick={() => setTarget(n.Addr)}
                 sx={{
-                  height: 30, fontSize: 12.5, borderRadius: 999, '& .MuiChip-label': { px: '14px' },
+                  height: 30, fontSize: 12.5, borderRadius: '6px', '& .MuiChip-label': { px: '14px' },
                   '@media (max-width:900px)': { height: 28, fontSize: 12, '& .MuiChip-label': { px: '11px' } },
                   ...(active
                     ? { bgcolor: palette.primary, border: `1px solid ${palette.primary}`, color: '#fff', '&:hover': { bgcolor: palette.primary } }
@@ -147,8 +147,8 @@ export default function Reverse({ config: rootCfg }) {
         {summary && summary.total > 0 && (
           <Box sx={{
             mb: 2, px: 1.75, py: 1.25, borderRadius: '10px',
-            border: `1px solid ${summary.bad > 0 ? '#fecaca' : '#d1fae5'}`,
-            bgcolor: summary.bad > 0 ? '#fff5f5' : '#ecfdf5',
+            border: `1px solid ${summary.bad > 0 ? '#f3c6cc' : palette.border}`,
+            bgcolor: '#fafbfb',
             display: 'flex', alignItems: 'center', flexWrap: 'wrap', gap: 1.5,
           }}>
             <Badge tone={summary.suspectedInbound ? 'red' : (summary.bad > 0 ? 'yellow' : 'green')} dot>

@@ -5,12 +5,12 @@ import { mono, palette, shadow, shadowLg } from '../theme';
 
 /* 旧版 .badge: 圆角药丸 + 可选呼吸点 */
 const TONE = {
-  green: [palette.greenSoft, '#047857'],
-  red: [palette.redSoft, '#b91c1c'],
+  green: [palette.greenSoft, '#00702f'],
+  red: [palette.redSoft, palette.red],
   yellow: [palette.yellowSoft, '#b45309'],
   orange: ['#ffedd5', '#c2410c'],
-  gray: ['#f1f5f9', palette.text2],
-  indigo: [palette.primarySoft, palette.primary],
+  gray: ['#f1f3f5', palette.text2],
+  indigo: ['#edf2f7', '#3d5166'],
 };
 const pulseGreen = keyframes`0%,100%{box-shadow:0 0 0 0 rgba(16,185,129,.5)}50%{box-shadow:0 0 0 4px rgba(16,185,129,0)}`;
 const pulseRed = keyframes`0%,100%{box-shadow:0 0 0 0 rgba(239,68,68,.55)}50%{box-shadow:0 0 0 4px rgba(239,68,68,0)}`;
@@ -19,8 +19,8 @@ export function Badge({ tone = 'gray', dot = false, mono: isMono = false, childr
   const [bg, fg] = TONE[tone] || TONE.gray;
   return (
     <Box component="span" sx={{
-      display: 'inline-flex', alignItems: 'center', gap: '5px', px: '9px', py: '3px', fontSize: 12, fontWeight: 600,
-      borderRadius: 999, bgcolor: bg, color: fg, lineHeight: 1.4, whiteSpace: 'nowrap', verticalAlign: 'middle', fontVariantNumeric: 'tabular-nums',
+      display: 'inline-flex', alignItems: 'center', gap: '5px', px: '7px', py: '2px', fontSize: 12, fontWeight: 500,
+      borderRadius: '5px', bgcolor: bg, color: fg, lineHeight: 1.4, whiteSpace: 'nowrap', verticalAlign: 'middle', fontVariantNumeric: 'tabular-nums',
       ...(isMono ? { fontFamily: mono, fontSize: 12.5 } : {}),
       '@media (max-width:480px)': { fontSize: 11, px: '7px', py: '2px' }, ...sx,
     }} {...rest}>
@@ -57,13 +57,13 @@ export function ToolbarBox({ children, sx }) {
   return (
     <Stack direction="row" alignItems="center" sx={{
       gap: '10px 12px', flexWrap: 'wrap', p: '12px 14px', mb: 1.75,
-      background: 'linear-gradient(180deg, #f8fafc 0%, #fff 100%)', border: `1px solid ${palette.border}`, borderRadius: '12px',
+      background: '#fafbfb', border: `1px solid ${palette.border}`, borderRadius: '9px',
       '@media (max-width:900px)': { p: '10px 12px', gap: '8px' }, ...sx,
     }}>{children}</Stack>
   );
 }
 export function ToolbarLabel({ children }) {
-  return <Typography component="span" sx={{ fontSize: 11, fontWeight: 700, color: palette.text3, letterSpacing: '.06em', whiteSpace: 'nowrap', '@media (max-width:900px)': { display: 'none' } }}>{children}</Typography>;
+  return <Typography component="span" sx={{ fontSize: 12, color: palette.text3, whiteSpace: 'nowrap', '@media (max-width:900px)': { display: 'none' } }}>{children}</Typography>;
 }
 
 const TONE_ICON = {

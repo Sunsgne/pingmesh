@@ -94,10 +94,13 @@ function StatusCell({ row }) {
 export default function Tools({ config: cfg }) {
   const toast = useToast();
   const nodes = useMemo(() => Object.values(cfg.Network || {}).filter((n) => n && n.Pingmesh), [cfg]);
-  const [type, setType] = useState('icmp');
-  const [target, setTarget] = useState(cfg.Addr || '');
-  const [allChecked, setAllChecked] = useState(true);
-  const [checked, setChecked] = useState({});
+  // ?type=&from=&target= 由概览 / 矩阵 / ⌘K 的「运行 MTR」带入
+  const params = useMemo(() => new URLSearchParams(window.location.search), []);
+  const fromNode = nodes.find((n) => n.Addr === params.get('from'));
+  const [type, setType] = useState(() => (TYPE_META[params.get('type')] ? params.get('type') : 'icmp'));
+  const [target, setTarget] = useState(() => params.get('target') || (fromNode ? '' : cfg.Addr || ''));
+  const [allChecked, setAllChecked] = useState(!fromNode);
+  const [checked, setChecked] = useState(() => (fromNode ? Object.fromEntries(nodes.map((n) => [`${n.Addr}:${cfg.Port}`, n === fromNode])) : {}));
   const [rows, setRows] = useState({});
   const [sortBy, setSortBy] = useState('default'); // 'default' | 'delay' | 'loss'
   const [mtr, setMtr] = useState(null);
@@ -135,7 +138,7 @@ export default function Tools({ config: cfg }) {
   };
 
   const sortedNodes = useMemo(() => {
-    if (sortBy === 'default') return nodes;
+    if (sortBy === 'default') return fromNode ? [fromNode, ...nodes.filter((n) => n !== fromNode)] : nodes;
     return [...nodes].sort((a, b) => {
       const ma = metricOf(a); const mb = metricOf(b);
       if (sortBy === 'loss') return (mb.loss - ma.loss) || (ma.delay - mb.delay);
@@ -228,6 +231,11 @@ export default function Tools({ config: cfg }) {
       }
     }, { signal: ctrl.signal });
   };
+
+  // 只有源和目标都是已知节点才自动开始, 避免外部链接诱导节点去探测任意地址
+  useEffect(() => {
+    if (fromNode && (cfg.Network || {})[params.get('target')]) run();
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
 
   const colCnt = meta.cols.length - 1;
 

@@ -257,7 +257,7 @@ export default function PingChartDialog({ chart, onClose }) {
               ['峰值丢包', `${fwdSum.maxLoss.toFixed(1)} %`, fwdSum.maxLoss >= 5 ? palette.red : fwdSum.maxLoss > 0 ? palette.yellow : palette.green],
               ['采样点数', `${fwdSum.points}`, palette.text2],
             ].map(([k, v, c]) => (
-              <Box key={k} sx={{ p: '8px 12px', borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbff' }}>
+              <Box key={k} sx={{ p: '8px 12px', borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
                 <Typography sx={{ fontSize: 11, color: palette.text3 }}>{k}</Typography>
                 <Typography sx={{ fontSize: 16, fontWeight: 800, fontFamily: mono, color: c, lineHeight: 1.2, mt: 0.25 }}>{v}</Typography>
               </Box>
@@ -272,7 +272,7 @@ export default function PingChartDialog({ chart, onClose }) {
 
         {tab === 'bi' && (
           <Stack gap={2}>
-            <Box sx={{ p: 1.5, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbff' }}>
+            <Box sx={{ p: 1.5, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
               <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ mb: 1 }}>
                 <Badge tone="indigo">正向</Badge>
                 <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{chart?.title}</Typography>
@@ -282,7 +282,7 @@ export default function PingChartDialog({ chart, onClose }) {
                 <EChart option={option} height="100%" initOpts={{ renderer: 'canvas', useDirtyRect: true }} />
               </Box>
             </Box>
-            <Box sx={{ p: 1.5, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbff' }}>
+            <Box sx={{ p: 1.5, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
               <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ mb: 1 }}>
                 <Badge tone="green">反向</Badge>
                 <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{chart?.reverseTitle || '反向链路'}</Typography>
@@ -300,7 +300,7 @@ export default function PingChartDialog({ chart, onClose }) {
         )}
 
         {tab === 'diag' && (
-          <Box sx={{ p: 2, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbff' }}>
+          <Box sx={{ p: 2, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
             {diagLoading && <Box sx={{ py: 4, textAlign: 'center' }}><Spinner /></Box>}
             {!diagLoading && diagData && diagData._err && (
               <Typography sx={{ color: palette.red, fontSize: 13 }}>获取告警判定详情失败（可能目标未配置告警规则或节点不可达）</Typography>

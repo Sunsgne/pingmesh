@@ -8,6 +8,8 @@ import { Badge, EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel, Responsive
 import MtrTable from '../components/MtrTable';
 import { useConfirm, useToast } from '../components/Feedback';
 import { dlocal, fmtBeijing, getJSON, nestedQs, nodeBase, nodeName, postForm, runPool } from '../api';
+import { Topbar } from '../components/Shell';
+import { ChannelsCard, ClusterCard } from './alerts/OpsCards';
 import { useApp } from '../boot';
 import { mono, palette } from '../theme';
 
@@ -22,6 +24,33 @@ const TYPE_TAGS = {
   delay: ['yellow', '延迟'], loss: ['red', '丢包率'], jitter: ['indigo', '抖动'], quality: ['gray', '质量异常'],
 };
 const PAGE_SIZE = 25;
+
+const parseTs = (v) => new Date(String(v).replace(' ', 'T') + '+08:00').getTime();
+function durationText(ev) {
+  const sec = Math.max(0, Math.round(((ev.closed ? parseTs(ev.closed) : Date.now()) - parseTs(ev.opened)) / 1000));
+  if (!Number.isFinite(sec)) return '-';
+  const d = Math.floor(sec / 86400); const h = Math.floor((sec % 86400) / 3600); const m = Math.floor((sec % 3600) / 60);
+  if (d) return `${d} 天 ${h} 小时`;
+  if (h) return `${h} 小时 ${m} 分`;
+  return m ? `${m} 分 ${sec % 60} 秒` : `${sec} 秒`;
+}
+function eventKind(ev) {
+  if (ev.kind === 'probe') return '探针离线';
+  const ss = ev.suspects || [];
+  return ss.length ? ss[0].kind_label + (ss.length > 1 ? ` 等 ${ss.length} 处` : '') : '链路异常';
+}
+// 事件明细首行形如「A → B  丢包 3.3% ≥ 1%（观测 2 次）（窗口 60s / 规则 2 次）」, 列表里只留原因本身
+function eventReason(ev) {
+  const line = (ev.lines || [])[0] || '';
+  const parts = line.split(/\s{2,}/);
+  const body = parts.length > 1 ? parts.slice(1).join(' ') : line.replace(/^\S+ \([\d.]+\) /, '');
+  return body.replace(/（窗口[^）]*）/g, '').replace(/（观测[^）]*）/g, '').trim() || '-';
+}
+const csvCell = (v) => {
+  const t = String(v == null ? '' : v);
+  // 以 = + - @ 开头的内容会被表格软件当公式执行, 前置单引号转成文本
+  return `"${(/^[=+\-@]/.test(t) ? `'${t}` : t).replace(/"/g, '""')}"`;
+};
 
 const fmt = (d) => fmtBeijing(d, { seconds: true });
 function rangeWindow(range, crStart, crEnd) {
@@ -63,7 +92,6 @@ const muted = { color: palette.text3 };
 const tableSx = {
   '& tbody tr:last-child td': { borderBottom: 'none' },
   '& td': { verticalAlign: 'middle', lineHeight: 'normal' },
-  '& th': { textTransform: 'uppercase' },
 };
 const btnSm = {
   px: '10px', py: '5px', fontSize: 12.5, lineHeight: 'normal', borderRadius: '7px', minWidth: 0,
@@ -115,7 +143,6 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
     setAlertMasterOn(!(cfg.Base && cfg.Base.Alertenabled === -1));
   }, [cfg]);
 
-  const enabledChCount = (cfg.Channels || []).filter((c) => c && c.Enabled).length;
   const mailReady = !!(cfg.Alert && cfg.Alert.EmailHost && cfg.Alert.SendEmailAccount && cfg.Alert.RevcEmailList);
 
   const toggleAlertSwitch = async (nextOn) => {
@@ -173,8 +200,18 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
   const allNodes = useMemo(() => Object.values(cfg.Network || {}).sort((a, b) => (a.Name || a.Addr).localeCompare(b.Name || b.Addr)), [cfg]);
 
   // 一键跳转到故障发生窗口的 Pingmesh 矩阵回溯视图（前后各扩 10 分钟）
+  const exportCsv = () => {
+    const head = ['事件', '故障位置', '类型', '触发原因', '级别', '状态', '开始时间', '恢复时间', '持续时间', '处理说明'];
+    const body = eventView.map((ev) => [`#${ev.id}`, ev.headline, eventKind(ev), eventReason(ev), ev.severity === 'warning' ? '警告' : '严重',
+      ev.open ? '未恢复' : '已恢复', ev.opened, ev.closed || '', durationText(ev), ev.ack_reason || '']);
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(new Blob(['\ufeff' + [head, ...body].map((x) => x.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
+    a.download = `pingmesh-alerts-${fmtBeijing(new Date()).replace(/[ :]/g, '-')}.csv`;
+    a.click();
+    setTimeout(() => URL.revokeObjectURL(a.href), 1000);
+  };
+
   const replayInMatrix = (ev) => {
-    const parseTs = (s) => new Date(String(s).replace(' ', 'T') + '+08:00').getTime();
     const sMs = parseTs(ev.opened) - 10 * 60000;
     const eMs = (ev.closed ? parseTs(ev.closed) : Date.now()) + 10 * 60000;
     const sStr = fmtBeijing(new Date(sMs));
@@ -353,6 +390,14 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
     setMuteTargetInput(r ? r.Targetip : (allNodes[0] ? allNodes[0].Addr : ''));
     setMuteReason('');
   };
+  // ?mute=源IP|目标IP 由矩阵侧边详情的「屏蔽」带入
+  useEffect(() => {
+    const [f, t] = (new URLSearchParams(window.location.search).get('mute') || '').split('|');
+    const net = cfg.Network || {};
+    if (!isAdmin || !net[f] || !net[t]) return;
+    openMute({ Fromip: f, Fromname: nodeName(cfg, f), Targetip: t, Targetname: nodeName(cfg, t) });
+    setMuteScope('link');
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
   const openGlobalMuteModal = () => {
     setMuteRow({ _manual: true });
     setMuteScope('global');
@@ -418,47 +463,16 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
 
   return (
     <>
-      <Box sx={{
-        mb: 2, p: { xs: '12px 14px', md: '14px 18px' }, borderRadius: '12px',
-        border: `1px solid ${alertMasterOn ? '#bbf7d0' : '#fecaca'}`,
-        bgcolor: alertMasterOn ? '#f0fdf4' : '#fef2f2',
-        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1.5, flexWrap: 'wrap',
-      }}>
-        <Box sx={{ minWidth: 0, flex: '1 1 240px' }}>
-          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
-            <Typography sx={{ fontSize: 14.5, fontWeight: 700, color: palette.text }}>告警总开关</Typography>
-            <Badge tone={alertMasterOn ? 'green' : 'red'} dot>
-              {alertMasterOn ? '通知已开启' : '全局通知已暂停'}
-            </Badge>
-            <Typography component="span" sx={{ fontSize: 12, color: palette.text2 }}>
-              已启用通道 {enabledChCount} 个{mailReady ? ' · 邮件已配置' : ''}
-            </Typography>
-          </Box>
-          <Typography sx={{ fontSize: 12.5, color: palette.text2, mt: 0.4 }}>
-            {alertMasterOn
-              ? '故障触发与恢复将自动推送至所有已启用通道；变更或维护期间可一键暂停，无需逐个关闭通道。'
-              : '当前处于全局静音状态：故障检测与下方报警记录照常生成，但不会发送任何对外消息。'}
-          </Typography>
+      <Topbar>
+        <span className="text-[13px] text-secondary">报警通知{switchBusy ? '：同步中' : alertMasterOn ? '' : '：已暂停'}</span>
+        <Switch checked={alertMasterOn} disabled={switchBusy || !isAdmin} onChange={(_, v) => toggleAlertSwitch(v)} inputProps={{ 'aria-label': '报警通知总开关' }}
+          title={isAdmin ? '关闭后所有渠道都不再发送，故障检测和记录照常' : '仅管理员可切换'} />
+      </Topbar>
+      {!alertMasterOn && (
+        <Box sx={{ mb: 1.75, px: 2, py: 1.25, borderRadius: '10px', border: '1px solid #f3c6cc', bgcolor: palette.redSoft, color: palette.red, fontSize: 13 }}>
+          报警通知已全部暂停。故障检测和下面的记录照常，但不会发送任何消息。
         </Box>
-        <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexShrink: 0 }}>
-          {isAdmin ? (
-            <FormControlLabel
-              sx={{ m: 0 }}
-              control={(
-                <Switch
-                  checked={alertMasterOn}
-                  disabled={switchBusy}
-                  color={alertMasterOn ? 'success' : 'error'}
-                  onChange={(_, v) => toggleAlertSwitch(v)}
-                />
-              )}
-              label={<Typography sx={{ fontSize: 13, fontWeight: 600, color: alertMasterOn ? '#047857' : '#b91c1c' }}>{switchBusy ? '同步中...' : (alertMasterOn ? '开启' : '已关闭')}</Typography>}
-            />
-          ) : (
-            <Typography sx={{ fontSize: 12, color: palette.text3 }}>仅管理员可切换</Typography>
-          )}
-        </Box>
-      </Box>
+      )}
 
       {mutes.length > 0 && (
         <Panel flat sx={{ mb: 2 }} title={<>屏蔽中的目标 <Badge tone="yellow">{mutes.length} 个</Badge></>}
@@ -501,14 +515,15 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
       )}
 
       <Panel
-        title={<>报警记录 {events.length > 0 && <Badge tone="red">{events.length} 起</Badge>}</>}
-        sub="与通知同一条记录：一次故障一个编号，链路全部恢复后记为已恢复"
+        title={<>事件 {events.length > 0 && <Badge tone="gray">{events.length}</Badge>}</>}
+        sub="编号与收到的通知一致"
         actions={(
           <>
             {loading && <Spinner />}
             {isAdmin && mutes.length === 0 && (
               <Button variant="outlined" size="small" sx={btnSm} onClick={openGlobalMuteModal}>新增全网屏蔽</Button>
             )}
+            <Button variant="outlined" size="small" sx={btnSm} disabled={eventView.length === 0} onClick={exportCsv}>导出 CSV</Button>
             <Button variant="outlined" size="small" sx={btnSm} onClick={() => setShowLinks((v) => !v)}>
               {linksVisible ? '收起链路明细' : `链路明细${count > 0 ? ` (${count})` : ''}`}
             </Button>
@@ -551,37 +566,26 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
           <Table sx={tableSx}>
             <TableHead>
               <TableRow>
-                <TableCell>开始</TableCell><TableCell>事件</TableCell><TableCell>矩阵定位 / 故障点</TableCell>
-                <TableCell>链路</TableCell><TableCell>状态</TableCell><TableCell>恢复</TableCell><TableCell sx={{ width: 130 }}>操作</TableCell>
+                <TableCell>事件</TableCell><TableCell>故障位置</TableCell><TableCell>类型</TableCell><TableCell>触发原因</TableCell>
+                <TableCell>状态</TableCell><TableCell>开始时间</TableCell><TableCell>持续时间</TableCell><TableCell sx={{ width: 130 }}>操作</TableCell>
               </TableRow>
             </TableHead>
             <TableBody>
               {pagedEvents.map((ev) => (
                 <TableRow hover key={ev.id}>
-                  <TableCell sx={{ width: 168, whiteSpace: 'nowrap' }}>{ev.opened}</TableCell>
-                  <TableCell sx={{ width: 130, fontFamily: mono, fontSize: 12.5, whiteSpace: 'nowrap' }}>#{ev.id}</TableCell>
-                  <TableCell sx={{ fontWeight: 700 }}>
-                    {ev.severity === 'warning'
-                      ? <Badge tone="yellow" sx={{ mr: 0.75 }}>P2 警告</Badge>
-                      : <Badge tone="red" sx={{ mr: 0.75 }}>P1 严重</Badge>}
-                    {ev.kind === 'probe' && <Badge tone="orange" sx={{ mr: 0.75 }}>探针离线</Badge>}
-                    {ev.kind !== 'probe' && (ev.suspects || []).length > 0 && (
-                      <Badge tone={ev.suspects[0].kind.startsWith('node_') ? 'red' : 'yellow'} sx={{ mr: 0.75 }}>
-                        {ev.suspects[0].kind_label}{ev.suspects.length > 1 ? ` +${ev.suspects.length - 1}` : ''}
-                      </Badge>
-                    )}
-                    {ev.headline}
-                  </TableCell>
-                  <TableCell sx={{ width: 72, whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{ev.recovered} / {ev.links}</TableCell>
-                  <TableCell sx={{ width: 136 }}>
+                  <TableCell sx={{ fontFamily: mono, fontSize: 12.5, whiteSpace: 'nowrap', color: palette.text2 }}>#{ev.id}</TableCell>
+                  <TableCell sx={{ fontWeight: 600, minWidth: 180 }}>{ev.headline}</TableCell>
+                  <TableCell sx={{ color: palette.text2, whiteSpace: 'nowrap' }}>{eventKind(ev)}</TableCell>
+                  <TableCell title={(ev.lines || []).join('\n')}>{eventReason(ev)}</TableCell>
+                  <TableCell>
                     <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
-                      {ev.open ? <Badge tone="red" dot>未恢复</Badge> : <Badge tone="green">已恢复</Badge>}
-                      {ev.acked && (
-                        <Badge tone="indigo" title={`${ev.ack_by || ''} ${ev.ack_reason || ''}`.trim()}>已确认</Badge>
-                      )}
+                      {ev.open ? <Badge tone={ev.severity === 'warning' ? 'yellow' : 'red'} dot>未恢复</Badge> : <Badge tone="gray">已恢复</Badge>}
+                      {ev.open && ev.links > 1 && <Box component="span" sx={{ ...muted, fontSize: 12 }}>{ev.recovered} / {ev.links}</Box>}
+                      {ev.acked && <Badge tone="indigo" title={`${ev.ack_by || ''} ${ev.ack_reason || ''}`.trim()}>已确认</Badge>}
                     </Box>
                   </TableCell>
-                  <TableCell sx={{ width: 168, whiteSpace: 'nowrap' }}>{ev.closed || '—'}</TableCell>
+                  <TableCell sx={{ whiteSpace: 'nowrap', color: palette.text2, fontVariantNumeric: 'tabular-nums' }}>{ev.opened}</TableCell>
+                  <TableCell title={ev.closed ? `恢复于 ${ev.closed}` : ''} sx={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{durationText(ev)}</TableCell>
                   <TableCell sx={{ whiteSpace: 'nowrap' }}>
                     <Link component="button" underline="none" onClick={() => setEventOpen(ev)}
                       sx={{ fontSize: 13.5, color: palette.primary, mr: 1.25 }}>查看</Link>
@@ -674,6 +678,13 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
         </Panel>
       )}
 
+      {isAdmin && (
+        <div className="mt-3.5 grid grid-cols-[1.3fr_1fr] items-start gap-3.5 max-[1000px]:grid-cols-1">
+          <ClusterCard onRoute={navigate} />
+          <ChannelsCard cfg={cfg} mailReady={mailReady} onRoute={navigate} />
+        </div>
+      )}
+
       <SpDialog open={!!eventOpen} onClose={() => setEventOpen(null)} title={eventOpen ? `#${eventOpen.id}` : ''} wide
         actions={eventOpen ? (
           <>
@@ -700,7 +711,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
               <Box sx={{ color: palette.text3, fontSize: 12.5 }}>{eventOpen.opened}{eventOpen.closed ? ` → ${eventOpen.closed}` : ''}</Box>
             </Box>
             {eventOpen.ack_reason && (
-              <Box sx={{ mb: 2, px: 1.5, py: 1, borderRadius: '8px', bgcolor: '#eef2ff', border: '1px solid #c7d2fe', fontSize: 13, color: '#3730a3' }}>
+              <Box sx={{ mb: 2, px: 1.5, py: 1, borderRadius: '8px', bgcolor: '#f1f3f5', fontSize: 13, color: palette.text2 }}>
                 处理说明：{eventOpen.ack_reason}
               </Box>
             )}

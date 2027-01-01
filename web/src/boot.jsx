@@ -1,6 +1,7 @@
 import { createContext, lazy, StrictMode, Suspense, useCallback, useContext, useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { Box, Button, CssBaseline, ThemeProvider } from '@mui/material';
+import './index.css';
 import { theme } from './theme';
 import { getJSON } from './api';
 import Shell from './components/Shell';
@@ -64,6 +65,8 @@ function SpaApp({ initialId }) {
   const [ctx, setCtx] = useState(null);
   const [bootErr, setBootErr] = useState(null);
   const [pageId, setPageId] = useState(() => initialId || pageIdFromPath(window.location.pathname));
+  // 同一页面只换了查询参数时(如 ⌘K 里换节点), 递增以重新挂载页面读取新参数
+  const [navSeq, setNavSeq] = useState(0);
   const navGuardRef = useRef(null);
 
   const setNavGuard = useCallback((fn) => {
@@ -88,7 +91,7 @@ function SpaApp({ initialId }) {
       window.location.href = href;
       return;
     }
-    if (nextId === pageId && url.hash === window.location.hash) return;
+    if (nextId === pageId && url.hash === window.location.hash && url.search === window.location.search) return;
     if (navGuardRef.current) {
       const msg = navGuardRef.current();
       if (msg) {
@@ -99,12 +102,14 @@ function SpaApp({ initialId }) {
     }
     window.history.pushState({ pageId: nextId }, '', url.pathname + url.search + url.hash);
     setPageId(nextId);
+    if (url.search) setNavSeq((n) => n + 1);
     window.scrollTo({ top: 0, behavior: 'instant' });
   }, [pageId, confirm]);
 
   useEffect(() => {
     const onPop = () => {
       setPageId(pageIdFromPath(window.location.pathname));
+      if (window.location.search) setNavSeq((n) => n + 1);
     };
     window.addEventListener('popstate', onPop);
     return () => window.removeEventListener('popstate', onPop);
@@ -154,7 +159,7 @@ function SpaApp({ initialId }) {
     <AppCtx.Provider value={{ navigate, setNavGuard, updateConfig }}>
       <Shell page={pageId} title={route.title} user={ctx.user} config={ctx.config} onRoute={navigate}>
         <Suspense fallback={<Box sx={{ py: 10, display: 'grid', placeItems: 'center' }}><Spinner size={26} /></Box>}>
-          <PageComponent key={pageId} user={ctx.user} config={ctx.config} isAdmin={ctx.user.role === 'admin'} />
+          <PageComponent key={`${pageId}:${navSeq}`} user={ctx.user} config={ctx.config} isAdmin={ctx.user.role === 'admin'} />
         </Suspense>
       </Shell>
     </AppCtx.Provider>

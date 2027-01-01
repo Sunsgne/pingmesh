@@ -1,34 +1,32 @@
 import { createTheme } from '@mui/material/styles';
 
-// 沿用 modern.css 的原有配色 / 圆角 / 阴影, 仅换成 MUI 组件实现
+// 浅色 + 翡翠绿设计变量, 与 src/index.css 的 @theme 保持一致(MUI 页面和 Tailwind 页面共用一套颜色)
 export const palette = {
-  bg: '#f1f5f9',
+  bg: '#f7f8f9',
   card: '#ffffff',
-  border: '#e2e8f0',
-  text: '#0f172a',
-  text2: '#475569',
-  text3: '#94a3b8',
-  primary: '#4f46e5',
-  primary2: '#6366f1',
-  primarySoft: '#eef2ff',
-  green: '#10b981',
-  greenSoft: '#ecfdf5',
-  yellow: '#f59e0b',
-  yellowSoft: '#fffbeb',
-  red: '#ef4444',
-  redSoft: '#fef2f2',
-  sidebarBg: '#0f172a',
-  sidebarText: '#94a3b8',
+  border: '#e6e8eb',
+  text: '#14181f',
+  text2: '#566070',
+  text3: '#7d8795',
+  primary: '#00873a',
+  primary2: '#1f9d55',
+  primarySoft: '#e7f5ec',
+  green: '#00873a',
+  greenSoft: '#e7f5ec',
+  yellow: '#e0902a',
+  yellowSoft: '#fef4e0',
+  red: '#d1293d',
+  redSoft: '#fdecee',
 };
 
-export const shadow = '0 1px 2px rgba(15, 23, 42, .06), 0 1px 3px rgba(15, 23, 42, .08)';
-export const shadowLg = '0 10px 30px rgba(15, 23, 42, .18)';
+export const shadow = '0 1px 2px rgba(20, 24, 31, .04)';
+export const shadowLg = '0 10px 30px rgba(20, 24, 31, .14)';
 export const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "微软雅黑", Arial, sans-serif';
 export const mono = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
 
 export const theme = createTheme({
   palette: {
-    primary: { main: palette.primary, light: palette.primary2, dark: '#4338ca' },
+    primary: { main: palette.primary, light: palette.primary2, dark: '#00702f' },
     success: { main: palette.green, contrastText: '#fff' },
     warning: { main: palette.yellow },
     error: { main: palette.red },
@@ -40,7 +38,7 @@ export const theme = createTheme({
   typography: {
     fontFamily: font,
     fontSize: 13,
-    button: { textTransform: 'none', fontWeight: 600 },
+    button: { textTransform: 'none', fontWeight: 500 },
   },
   shadows: ['none', shadow, shadow, shadow, shadow, ...Array(20).fill(shadowLg)],
   components: {
@@ -60,11 +58,11 @@ export const theme = createTheme({
         ':focus-visible:not(.MuiButtonBase-root)': { outline: `2px solid ${palette.primary2}`, outlineOffset: 2 },
         '.MuiButtonBase-root:focus-visible': { outline: 'none' },
         '.MuiButtonBase-root.Mui-focusVisible': { outline: `2px solid ${palette.primary2}`, outlineOffset: 2 },
-        '::selection': { background: 'rgba(99,102,241,.22)' },
+        '::selection': { background: 'rgba(0,135,58,.18)' },
         a: { color: palette.primary, textDecoration: 'none' },
       },
     },
-    MuiPaper: { styleOverrides: { rounded: { borderRadius: 12 } } },
+    MuiPaper: { styleOverrides: { rounded: { borderRadius: 10 } } },
     MuiCard: {
       defaultProps: { elevation: 0 },
       styleOverrides: { root: { border: `1px solid ${palette.border}`, boxShadow: shadow } },
@@ -75,23 +73,23 @@ export const theme = createTheme({
         root: { borderRadius: 8, fontSize: 13.5, padding: '6px 16px' },
         sizeSmall: { fontSize: 12.5, padding: '3px 10px', borderRadius: 7 },
         outlined: { borderColor: palette.border, color: palette.text2, background: '#fff', '&:hover': { background: palette.bg, borderColor: palette.border, color: palette.text } },
-        containedPrimary: { background: `linear-gradient(135deg, ${palette.primary}, #6d28d9)`, '&:hover': { background: 'linear-gradient(135deg, #4338ca, #5b21b6)' } },
+        containedPrimary: { background: palette.primary, '&:hover': { background: '#00702f' } },
       },
     },
     MuiChip: { styleOverrides: { root: { fontWeight: 600 } } },
     MuiToggleButton: {
       styleOverrides: {
         root: {
-          border: 'none', borderRadius: '7px !important', padding: '5px 14px', lineHeight: 1.5,
-          fontWeight: 600, fontSize: 12.5, color: palette.text2, textTransform: 'none', whiteSpace: 'nowrap',
+          border: 'none', borderRadius: '5px !important', padding: '4px 12px', lineHeight: 1.5,
+          fontWeight: 500, fontSize: 12.5, color: palette.text2, textTransform: 'none', whiteSpace: 'nowrap',
           '@media (max-width:600px)': { padding: '5px 10px', fontSize: 12 },
-          '&.Mui-selected': { background: '#fff', color: palette.text, boxShadow: shadow },
+          '&.Mui-selected': { background: '#fff', color: palette.text, boxShadow: '0 1px 2px rgba(0,0,0,.1)' },
           '&.Mui-selected:hover': { background: '#fff' },
         },
       },
     },
     MuiToggleButtonGroup: {
-      styleOverrides: { root: { background: palette.border, borderRadius: 9, padding: 3, gap: 2, flexWrap: 'wrap' } },
+      styleOverrides: { root: { background: palette.bg, border: `1px solid ${palette.border}`, borderRadius: 8, padding: 2, gap: 2, flexWrap: 'wrap' } },
     },
     MuiDialog: {
       styleOverrides: {
@@ -112,7 +110,7 @@ export const theme = createTheme({
     },
     MuiBackdrop: {
       styleOverrides: {
-        root: { '&:not(.MuiBackdrop-invisible)': { backgroundColor: 'rgba(15, 23, 42, .45)', backdropFilter: 'blur(8px)' } },
+        root: { '&:not(.MuiBackdrop-invisible)': { backgroundColor: 'rgba(20, 24, 31, .3)' } },
       },
     },
     MuiDialogTitle: { styleOverrides: { root: { fontSize: 15, fontWeight: 700, '@media (max-width:600px)': { padding: '12px 14px' } } } },
@@ -128,15 +126,15 @@ export const theme = createTheme({
     MuiInputLabel: { styleOverrides: { root: { fontSize: 13.5 } } },
     MuiTableCell: {
       styleOverrides: {
-        root: { borderBottom: '1px solid #f1f5f9', padding: '11px 16px', fontSize: 13.5 },
-        head: { color: palette.text3, fontSize: 12, fontWeight: 600, letterSpacing: '.06em', borderBottom: `1px solid ${palette.border}`, whiteSpace: 'nowrap' },
+        root: { borderBottom: '1px solid #f0f1f3', padding: '11px 16px', fontSize: 13.5 },
+        head: { color: palette.text3, fontSize: 12, fontWeight: 500, borderBottom: `1px solid ${palette.border}`, whiteSpace: 'nowrap' },
       },
     },
-    MuiTableRow: { styleOverrides: { root: { '&.MuiTableRow-hover:hover': { background: '#f8fafc' } } } },
+    MuiTableRow: { styleOverrides: { root: { '&.MuiTableRow-hover:hover': { background: '#fafbfb' } } } },
     MuiTab: { styleOverrides: { root: { textTransform: 'none', fontWeight: 600, fontSize: 13.5, minHeight: 46 } } },
     MuiIconButton: {
       styleOverrides: {
-        root: { WebkitTapHighlightColor: 'transparent', '&:hover': { background: '#f1f5f9' } },
+        root: { WebkitTapHighlightColor: 'transparent', '&:hover': { background: '#f0f1f3' } },
       },
     },
     MuiTooltip: { styleOverrides: { tooltip: { background: 'rgba(15,23,42,.92)', fontSize: 12 } } },

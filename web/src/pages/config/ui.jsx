@@ -41,7 +41,7 @@ export function Input({ value, onChange, type = 'text', placeholder, isMono, den
         ...(width ? { width } : {}),
         '& .MuiOutlinedInput-root': { borderRadius: '8px', ...(isMono ? { fontFamily: mono, fontSize: 12.5 } : {}) },
         '& .MuiOutlinedInput-input': dense ? { padding: '4px 8px', ...(isMono ? {} : { fontSize: 13.5 }) } : {},
-        '& .MuiOutlinedInput-root.Mui-focused fieldset': { borderColor: palette.primary2, borderWidth: 1, boxShadow: '0 0 0 3px rgba(99,102,241,.15)' },
+        '& .MuiOutlinedInput-root.Mui-focused fieldset': { borderColor: palette.primary2, borderWidth: 1, boxShadow: '0 0 0 3px rgba(0,135,58,.15)' },
         ...sx,
       }}
       {...rest}
@@ -59,7 +59,7 @@ export function TextArea({ value, onChange, rows = 3, placeholder, readOnly, sx,
       sx={{
         '& .MuiOutlinedInput-root': { p: '9px 12px', borderRadius: '8px', fontFamily: mono, fontSize: 12.5, lineHeight: 1.6, alignItems: 'flex-start' },
         '& textarea': { resize: 'vertical', padding: 0 },
-        '& .MuiOutlinedInput-root.Mui-focused fieldset': { borderColor: palette.primary2, borderWidth: 1, boxShadow: '0 0 0 3px rgba(99,102,241,.15)' },
+        '& .MuiOutlinedInput-root.Mui-focused fieldset': { borderColor: palette.primary2, borderWidth: 1, boxShadow: '0 0 0 3px rgba(0,135,58,.15)' },
         ...sx,
       }}
     />
