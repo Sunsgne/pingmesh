@@ -51,28 +51,23 @@ func TestElectionRPCBodySignature(t *testing.T) {
 		g.CfgLock.Lock()
 		g.Cfg.Password, g.Cfg.Mode = oldPwd, oldMode
 		g.CfgLock.Unlock()
-		electionBodySigned.Store(false)
 	}()
 	const u = "http://10.0.0.1:8899/api/cluster/heartbeat.json"
 	body := []byte(`{"term":1,"leader":"10.0.0.1:8899","lease_ms":15000}`)
-	call := func(url string, b []byte) (bool, bool) {
+	call := func(url string, b []byte) bool {
 		var hb g.HeartbeatRequest
 		return readElectionRPC(httptest.NewRecorder(), httptest.NewRequest("POST", url, bytes.NewReader(b)), &hb)
 	}
 	signed, _ := g.SignURLWithBody(u, "rpc-test", body)
-	if s, ok := call(signed, body); !s || !ok {
+	if !call(signed, body) {
 		t.Fatal("valid signed body rejected")
 	}
 	signed, _ = g.SignURLWithBody(u, "rpc-test", body)
-	if _, ok := call(signed, bytes.Replace(body, []byte(`"term":1`), []byte(`"term":9`), 1)); ok {
+	if call(signed, bytes.Replace(body, []byte(`"term":1`), []byte(`"term":9`), 1)) {
 		t.Fatal("tampered body accepted")
 	}
-	if s, ok := call(g.SignURL(u, "rpc-test"), body); s || !ok {
-		t.Fatal("unsigned body must be accepted before the cluster has switched over")
-	}
-	electionBodySigned.Store(true)
-	if _, ok := call(g.SignURL(u, "rpc-test"), body); ok {
-		t.Fatal("unsigned body accepted after the switch-over")
+	if call(g.SignURL(u, "rpc-test"), body) {
+		t.Fatal("body without a signature accepted")
 	}
 }
 

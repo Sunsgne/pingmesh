@@ -72,9 +72,6 @@ const (
 	rpcUnreachable
 )
 
-// 曾返回过有效报文签名的节点: 此后缺签名的响应一律视为被篡改
-var signedPeers sync.Map
-
 func postClusterJSON(endpoint, path string, reqBody interface{}, respBody interface{}, timeout time.Duration) rpcOutcome {
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
@@ -91,14 +88,8 @@ func postClusterJSON(endpoint, path string, reqBody interface{}, respBody interf
 	if resp.StatusCode != http.StatusOK {
 		return rpcUnreachable
 	}
-	if sign := resp.Header.Get(g.BodySignHeader); sign != "" {
-		if !g.VerifyResponseBody(path, nonce, sign, body) {
-			seelog.Warnf("[quorum] response signature mismatch from %s%s, ignored", endpoint, path)
-			return rpcUnreachable
-		}
-		signedPeers.Store(endpoint, true)
-	} else if _, ok := signedPeers.Load(endpoint); ok {
-		seelog.Warnf("[quorum] unsigned response from %s%s, ignored", endpoint, path)
+	if !g.VerifyResponseBody(path, nonce, resp.Header.Get(g.BodySignHeader), body) {
+		seelog.Warnf("[quorum] response from %s%s ignored: body signature missing or invalid", endpoint, path)
 		return rpcUnreachable
 	}
 	if err := json.Unmarshal(body, respBody); err != nil {
