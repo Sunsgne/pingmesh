@@ -155,6 +155,8 @@ export function linkChartOption({ lastcheck = [], series = [], baseline = 0, com
     tooltip: {
       trigger: 'axis', renderMode: 'richText', backgroundColor: '#fff', borderColor: palette.border, borderWidth: 1, padding: [8, 12],
       textStyle: { color: palette.text, fontSize: 12 }, confine: true, transitionDuration: 0,
+      // 触屏: 提示框贴到手指另一侧的上方, 不挡住正在看的位置
+      ...(slider ? { position: (pt, _p, _d, _r, size) => [pt[0] < size.viewSize[0] / 2 ? size.viewSize[0] - size.contentSize[0] - 4 : 4, 0] } : {}),
       axisPointer: { lineStyle: { color: '#c9ced6' } },
       formatter: (params) => {
         if (!params || !params.length) return '';
@@ -183,13 +185,15 @@ export function linkChartOption({ lastcheck = [], series = [], baseline = 0, com
     yAxis: [
       { type: 'value', min, max, splitNumber: compact ? 2 : 4, axisLabel: { color: palette.text3, fontSize: fs, hideOverlap: true, showMinLabel: false, showMaxLabel: false, formatter: (v) => String(Number(v.toFixed(2))) }, splitLine: { lineStyle: { color: '#f0f1f3' } } },
       // 丢包柱只占下方三分之一; 只标 0~峰值档位的刻度
-      { type: 'value', min: 0, max: lossMax * 3, interval: lossMax, show: peak > 0, axisLabel: { color: palette.red, fontSize: fs, formatter: (v) => (v === lossMax ? `${v}%` : '') }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
+      { type: 'value', min: 0, max: lossMax * 3, interval: lossMax, show: peak > 0, axisLabel: { color: palette.text3, fontSize: fs, formatter: (v) => (v === lossMax ? `丢包\n${v}%` : '') }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
     ],
     series: list.map((s, i) => (s.kind === 'loss'
       ? { name: s.name, type: 'bar', yAxisIndex: 1, data: s.values, barMinWidth: 1, barMaxWidth: 6, barGap: '-100%', itemStyle: { color: s.color, opacity: 0.85 } }
       : {
         name: s.name, type: 'line', data: s.values, showSymbol: false, connectNulls: false, emphasis: { disabled: true },
-        itemStyle: { color: s.color }, lineStyle: { width: 1.6 }, z: 3,
+        itemStyle: { color: s.color },
+        // 两个方向数值相同时会完全重叠: 反向画成垫在下面的宽浅线, 两条都看得见
+        lineStyle: s.under ? { width: 4, opacity: 0.4 } : { width: 1.6 }, z: s.under ? 2 : 3,
         ...(i === 0 && baseline > 0 ? {
           markLine: {
             silent: true, symbol: 'none', lineStyle: { color: palette.text3, type: 'dashed', width: 1 },

@@ -104,7 +104,7 @@ export default function PingChartDialog({ chart, onClose }) {
     if (mode === 'bi') {
       return [
         { id: 'fwd', name: '正向延迟', color: palette.primary, kind: 'ms', key: 'avgdelay' },
-        { id: 'rev', name: '反向延迟', color: BLUE, kind: 'ms', key: 'avgdelay', other: true },
+        { id: 'rev', name: '反向延迟', color: BLUE, kind: 'ms', key: 'avgdelay', other: true, under: true },
         { id: 'floss', name: '正向丢包', color: palette.red, kind: 'loss', key: 'losspk' },
         { id: 'rloss', name: '反向丢包', color: '#e58a2f', kind: 'loss', key: 'losspk', other: true },
       ];
@@ -184,7 +184,7 @@ export default function PingChartDialog({ chart, onClose }) {
   const num = (v) => (v == null ? '-' : fmtMs(v));
   const stats = [
     ['平均延迟', sum ? `${num(sum.avg)} ms` : '-'],
-    ['最大延迟', sum ? `${num(sum.max)} ms` : '-'],
+    ['最大延迟', sum ? `${num(sum.max)} ms` : '-', sum ? '单次最高' : ''],
     ['丢包', sum ? `${sum.loss.toFixed(sum.loss > 0 && sum.loss < 1 ? 2 : 1)} %` : '-', sum && sum.peakLoss > 0 ? `最高 ${sum.peakLoss.toFixed(1)} %` : ''],
     ['抖动', sum && sum.jitter != null ? `${num(sum.jitter)} ms` : '-'],
   ];
@@ -227,7 +227,7 @@ export default function PingChartDialog({ chart, onClose }) {
           )}
         </div>
         <div className="relative h-[330px] px-4 pt-2 max-[600px]:h-[300px] max-[600px]:px-2">
-          <EChart ref={chartRef} option={option} onEvents={onEvents} height="100%" initOpts={{ renderer: 'canvas', useDirtyRect: true }} />
+          <EChart ref={chartRef} option={option} onEvents={onEvents} height="100%" />
           {empty && <div className="absolute inset-0 grid place-items-center text-[13px] text-muted">{mode === 'rev' ? '反向没有探测数据' : '该时间段没有数据'}</div>}
         </div>
         <div className="flex min-h-9 flex-wrap items-center gap-2 px-5 pb-2 pt-1 text-xs text-muted max-[600px]:px-3.5">
