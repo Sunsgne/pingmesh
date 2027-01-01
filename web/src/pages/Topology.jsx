@@ -1,19 +1,19 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import {
-  Autocomplete, Box, Button, Checkbox, FormControlLabel, MenuItem, Select, Stack, Switch, TextField,
-} from '@mui/material';
-import { Badge, EmptyState, Mono, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
+import { Autocomplete, Popover, TextField, useMediaQuery } from '@mui/material';
+import { ListFilter, X } from 'lucide-react';
+import { EmptyState } from '../components/ui';
+import { Button } from '../components/shadcn/button';
+import { Dot, Tag } from '../components/shadcn/primitives';
 import { TopbarTime, useTimeWindow } from '../components/TimeFilter';
 import { getJSON, proxyTopologyUrl, rangeQueryString, runPool } from '../api';
 import { useApp } from '../boot';
-import { palette } from '../theme';
+import { lastedText, plainEvidence, useOpenEvents } from '../lib/faults';
+import { cityOf, cn } from '../lib/utils';
 import { applyStatus, buildModel } from './topology/graph';
 import TopoCanvas from './topology/TopoCanvas';
 import DiagDialog from './topology/DiagDialog';
 
 const STATE_KEY = 'sp-topo-state';
-const NARROW = '@media (max-width: 960px)';
-const chartBoxSx = { height: 'calc(100vh - 295px)', minHeight: 500, [NARROW]: { height: '56vh', minHeight: 380 } };
 
 function initialState(model) {
   let state = null;
@@ -34,22 +34,6 @@ function persistState(s) {
     sessionStorage.setItem(STATE_KEY, JSON.stringify({ view: s.view, group: s.group, qAddr: s.qAddr || '', badOnly: !!s.badOnly }));
   } catch (e) { /* ignore */ }
 }
-
-const selectSx = {
-  fontSize: 13.5,
-  '& .MuiSelect-select': { py: '5px', pl: '8px', pr: '28px !important', minHeight: 'unset' },
-};
-
-/* 旧版 .switch: 38×22 圆角开关 */
-const switchSx = {
-  width: 38, height: 22, p: 0,
-  '& .MuiSwitch-switchBase': {
-    p: '2px', '&.Mui-checked': { transform: 'translateX(16px)', color: '#fff' },
-    '&.Mui-checked + .MuiSwitch-track': { bgcolor: palette.primary, opacity: 1 },
-  },
-  '& .MuiSwitch-thumb': { width: 18, height: 18, boxShadow: '0 1px 3px rgba(0,0,0,.25)' },
-  '& .MuiSwitch-track': { borderRadius: 999, bgcolor: '#cbd5e1', opacity: 1 },
-};
 
 function stopAlarm() {
   if (window.__alertAudio) {
@@ -173,171 +157,147 @@ export default function Topology({ config: cfg }) {
     if (!e.target.checked) stopAlarm();
   };
 
-  const grouped = state.view === 'group';
+  const narrow = useMediaQuery('(max-width:900px)');
+  const rootRef = useRef(null);
+  const [isFs, setIsFs] = useState(false);
+  const [pop, setPop] = useState(null);
+  // 默认选中当前节点; 用户点掉后不再自动选中
+  const [cleared, setCleared] = useState(false);
+  const events = useOpenEvents(tw.tick);
+  useEffect(() => {
+    const onFs = () => setIsFs(!!document.fullscreenElement && document.fullscreenElement === rootRef.current);
+    document.addEventListener('fullscreenchange', onFs);
+    return () => document.removeEventListener('fullscreenchange', onFs);
+  }, []);
+  const toggleFs = () => {
+    if (document.fullscreenElement) document.exitFullscreen().catch(() => {});
+    else if (rootRef.current.requestFullscreen) rootRef.current.requestFullscreen().catch(() => {});
+  };
+
+  const grouped = state.view === 'group' && model.groupNames.length >= 2;
   const nodeOptions = useMemo(() => [''].concat(model.nodeOpts.map((o) => o.addr)), [model]);
   const failCount = sources.filter((a) => status[a] && status[a].st === 'fail').length;
-  const staleBanner = !empty && failCount > 0;
+  const focusAddr = grouped ? '' : state.qAddr || (cleared || !model.nodes[cfg.Addr] ? '' : cfg.Addr);
+  const select = (addr) => {
+    const off = !addr || addr === focusAddr;
+    setCleared(off);
+    update({ view: 'all', qAddr: off ? '' : addr });
+  };
+  const suspects = (topoDiag && topoDiag.bad_cells > 0 && topoDiag.suspects) || [];
+  const filters = (state.group ? 1 : 0) + (state.badOnly ? 1 : 0) + (grouped ? 1 : 0);
+  const container = isFs ? rootRef.current : undefined;
 
+  const card = useMemo(() => {
+    if (!focusAddr) return null;
+    const out = Object.values(model.links).filter((l) => l.from === focusAddr);
+    const m = out.map((l) => linkMetrics && linkMetrics[focusAddr] && linkMetrics[focusAddr][l.to]).filter(Boolean);
+    const ds = m.filter((x) => x.d > 0);
+    return {
+      links: out.length,
+      avg: ds.length ? `${(ds.reduce((a, x) => a + x.d, 0) / ds.length).toFixed(1)} ms` : '-',
+      loss: m.length ? `${(m.reduce((a, x) => a + (x.l || 0), 0) / m.length).toFixed(2)} %` : '-',
+    };
+  }, [focusAddr, model, linkMetrics]);
+
+  const box = 'rounded-[10px] border border-border bg-card shadow-card';
+  const field = 'h-9 w-full rounded-[7px] border border-border bg-card px-2 text-[13px] disabled:opacity-50';
+  const node = focusAddr && model.nodes[focusAddr];
+  const lossOf = (s) => (s.max_loss > 0 ? `丢包 ${Number(s.max_loss).toFixed(1)}%` : s.max_delay > 0 ? `延迟 ${Number(s.max_delay).toFixed(0)} ms` : '');
+
+  if (empty) {
+    return (
+      <EmptyState sx={{ pt: '200px', fontSize: 14 }}>
+        尚无拓扑数据：请到「系统配置 → 节点管理」添加节点并配置监测关系，或检查本节点配置是否完整（系统配置 → 高级 JSON）
+      </EmptyState>
+    );
+  }
   return (
-    <>
-    <TopbarTime tw={tw} />
-    <Box sx={{ display: 'grid', gridTemplateColumns: 'minmax(0,1fr) 280px', gap: 2, alignItems: 'start', [NARROW]: { gridTemplateColumns: '1fr' } }}>
-      <Panel title="骨干拓扑" sub="点节点看它的直连线路和延迟，点连线看诊断" sx={{ minWidth: 0 }}>
-        {staleBanner && (
-          <Box sx={{
-            mb: 1.5, px: 1.5, py: 1, borderRadius: 1.5, bgcolor: '#fffbeb', border: '1px solid #fde68a',
-            color: '#92400e', fontSize: 12.5, display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap',
-          }}>
-            <span>
-              {`${failCount} / ${sources.length} 个探测节点状态拉取失败，图中部分连线可能不是最新状态`}
-            </span>
-            <Button size="small" variant="outlined" onClick={() => tw.refresh()}
-              sx={{ py: '2px', px: 1.25, fontSize: 12, minWidth: 0, color: '#92400e', borderColor: '#f59e0b' }}>
-              立即重试
-            </Button>
-          </Box>
-        )}
-        <ToolbarBox>
-          <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ minWidth: 0 }}>
-            <ToolbarLabel>视图</ToolbarLabel>
-            {model.groupNames.length >= 2 && (
-              <Select size="small" value={state.view} sx={{ ...selectSx, minWidth: 120 }} title="节点很多时建议用「按分组聚合」"
-                onChange={(e) => update({ view: e.target.value })}>
-                <MenuItem value="all">全部节点</MenuItem>
-                <MenuItem value="group">按分组聚合</MenuItem>
-              </Select>
-            )}
-            <Select size="small" displayEmpty value={state.group} disabled={grouped} sx={{ ...selectSx, maxWidth: 150 }} title="只看某个分组"
-              onChange={(e) => update({ group: e.target.value })}>
-              <MenuItem value="">全部分组</MenuItem>
-              {model.groupNames.map((g) => <MenuItem key={g} value={g}>{g}</MenuItem>)}
-            </Select>
-            <Autocomplete size="small" disableClearable autoHighlight disabled={grouped}
-              options={nodeOptions} value={state.qAddr}
-              getOptionLabel={(a) => (a ? model.nodes[a].name : '全部节点')}
-              onChange={(_, v) => update({ qAddr: v || '' })}
-              renderOption={(props, a) => {
-                const { key, ...rest } = props;
-                return <li key={a || '__all'} {...rest}>{a ? model.nodes[a].name : '全部节点'}</li>;
-              }}
-              slotProps={{ popper: { sx: { minWidth: 200 } } }}
-              sx={{ width: 180, '& .MuiOutlinedInput-root': { py: '1px !important', fontSize: 13.5 } }}
-              renderInput={(params) => <TextField {...params} title="只看某个节点" placeholder="搜索节点" />} />
-          </Stack>
-          <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap">
-            <FormControlLabel
-              control={<Checkbox size="small" checked={state.badOnly} onChange={(e) => update({ badOnly: e.target.checked })}
-                sx={{ p: 0, mr: '7px', '& .MuiSvgIcon-root': { fontSize: 18 } }} />}
-              label="只看异常"
-              sx={{ m: 0, py: '4px', '& .MuiFormControlLabel-label': { fontSize: 12.5, fontWeight: 600, color: palette.text2 },
-                '&:hover .MuiFormControlLabel-label': { color: palette.primary } }} />
-            <Stack direction="row" alignItems="center" sx={{ gap: '7px', fontSize: 12.5, color: palette.text2 }}>
-              <Switch checked={sound} onChange={onSound} disableRipple sx={switchSx} inputProps={{ 'aria-label': '声音报警' }} />
-              声音报警
-            </Stack>
-          </Stack>
-        </ToolbarBox>
-        <Box sx={{ position: 'relative' }}>
-          {empty ? (
-            <Box sx={chartBoxSx}>
-              <EmptyState sx={{ pt: '200px', fontSize: 14 }}>
-                尚无拓扑数据：请到「系统配置 → 节点管理」添加节点并配置监测关系，或检查本节点配置是否完整（系统配置 → 高级 JSON）
-              </EmptyState>
-            </Box>
-          ) : (
-            <Box sx={{ ...chartBoxSx, position: 'relative' }}>
-              <TopoCanvas
-                model={model}
-                st={st}
-                state={state}
-                metrics={linkMetrics}
-                onSelectNode={(addr) => update({ view: 'all', qAddr: state.qAddr === addr ? '' : addr })}
-                onClickEdge={(edge) => setDiag(edge)}
-                onDrillGroup={(grp) => update({ view: 'all', group: grp })}
-              />
-            </Box>
-          )}
-        </Box>
-      </Panel>
+    <div ref={rootRef} className="relative flex h-full flex-col bg-background max-[900px]:block">
+      <div className="px-5 pt-3 max-[900px]:p-0 min-[1180px]:hidden"><TopbarTime tw={tw} /></div>
+      <div className="relative min-h-0 flex-1 max-[900px]:flex max-[900px]:flex-col max-[900px]:gap-3">
+        <div className={cn('h-full', narrow && 'order-last h-[min(110vw,560px)] overflow-hidden rounded-[10px] border border-border bg-card')}>
+          <TopoCanvas
+            model={model} st={st} state={state} metrics={linkMetrics} focusAddr={focusAddr} narrow={narrow} isFs={isFs} onToggleFs={toggleFs}
+            onSelectNode={select}
+            onClickEdge={(edge) => setDiag(edge)}
+            onDrillGroup={(grp) => update({ view: 'all', group: grp })}
+            controls={<Button variant="ghost" className="h-7 px-2" onClick={(e) => setPop(e.currentTarget)}><ListFilter />筛选{filters > 0 && <Tag tone="ok">{filters}</Tag>}</Button>}
+          />
+        </div>
 
-      <Box sx={{ minWidth: 0 }}>
-        {topoDiag && (
-          <Panel
-            title={<>矩阵定位 {topoDiag.bad_cells > 0 ? <Badge tone="red">{(topoDiag.suspects || []).length} 处</Badge> : <Badge tone="green">正常</Badge>}</>}
-            sub={topoDiag.bad_cells > 0 ? '点击嫌疑节点聚焦一跳拓扑' : `${topoDiag.total_cells} 条监测链路均正常`}
-            sx={{ mb: 2 }}
-            bodySx={{ p: topoDiag.bad_cells > 0 ? '10px 12px' : '12px 16px' }}
-          >
-            {topoDiag.bad_cells > 0 && (topoDiag.suspects || []).length > 0 ? (
-              <Stack gap={1}>
-                {topoDiag.suspects.slice(0, 5).map((s, idx) => {
-                  const targetAddr = s.ip || '';
-                  const focused = !!targetAddr && state.qAddr === targetAddr;
-                  const title = s.kind.startsWith('node_') ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`;
-                  return (
-                    <Box key={idx} onClick={() => targetAddr && update({ view: 'all', qAddr: focused ? '' : targetAddr })}
-                      sx={{
-                        p: '8px 10px', borderRadius: '8px', cursor: targetAddr ? 'pointer' : 'default',
-                        bgcolor: focused ? '#fef2f2' : '#fff5f5',
-                        border: `1px solid ${focused ? '#ef4444' : '#fecaca'}`,
-                        transition: 'all .12s', '&:hover': { borderColor: '#ef4444' },
-                      }}>
-                      <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, mb: 0.4, flexWrap: 'wrap' }}>
-                        <Badge tone={s.kind.startsWith('node_') || s.kind === 'link_bi' ? 'red' : 'yellow'}>{s.kind_label}</Badge>
-                        <Box component="b" sx={{ fontSize: 12.5 }}>{title}</Box>
-                      </Box>
-                      <Box sx={{ fontSize: 11.5, color: palette.text2, lineHeight: 1.4 }}>{s.evidence}</Box>
-                    </Box>
-                  );
-                })}
-              </Stack>
-            ) : (
-              <Box sx={{ fontSize: 12.5, color: '#047857' }}>当前拓扑下无告警链路。</Box>
-            )}
-          </Panel>
+        {node && card && (
+          <section aria-label="当前节点" className={cn(box, 'w-[232px] px-4 py-3.5 min-[901px]:max-[1179px]:w-[190px] min-[901px]:absolute min-[901px]:left-[18px] min-[901px]:top-[18px] max-[900px]:w-full')}>
+            <div className="flex items-center text-xs text-muted"><span className="flex-1">当前节点</span><Button variant="ghost" size="icon" className="-my-1.5 -mr-2 size-7" aria-label="取消选中" title="取消选中" onClick={() => select('')}><X /></Button></div>
+            <div className="mt-1 truncate font-mono text-[15px] font-semibold" title={focusAddr}>{node.name}</div>
+            <div className="mb-2 mt-0.5 text-[13px] text-secondary">{[cityOf(node.name), st.nodeBad[focusAddr] ? '无法访问' : node.source ? '探测节点' : '被测目标'].filter(Boolean).join(' · ')}</div>
+            {[['直连链路', `${card.links} 条`], ['平均延迟', card.avg], ['平均丢包', card.loss]].map(([k, v]) => (
+              <div key={k} className={cn('flex justify-between border-t border-line py-2 text-[13px] last:pb-0', k !== '平均延迟' && 'min-[901px]:max-[1179px]:hidden')}><span className="text-secondary">{k}</span><b className="font-mono font-semibold tabular-nums">{v}</b></div>
+            ))}
+          </section>
         )}
 
-        <Panel title="节点状态" sub={empty ? '' : `${sources.length} 个探测节点 · 点击聚焦`} sx={{ mb: 2 }}
-          bodySx={{ p: '8px 0', maxHeight: 380, overflowY: 'auto' }}>
-          <Box component="table" sx={{
-            width: '100%', borderCollapse: 'collapse', fontSize: 13.5, lineHeight: 'normal',
-            '& td': { p: '10px 16px', borderBottom: '1px solid #f1f5f9', verticalAlign: 'middle' },
-            '& tr': { cursor: 'pointer' },
-            '& tr:hover': { background: '#f8fafc' },
-            '& tr:last-child td': { borderBottom: 'none' },
-          }}>
-            <tbody>
-              {!empty && sources.map((addr) => {
-                const s = status[addr] || { st: 'pending' };
-                const focused = state.qAddr === addr;
+        <div className="flex w-[250px] flex-col gap-2.5 min-[901px]:absolute min-[901px]:right-[18px] min-[901px]:top-[18px] max-[900px]:w-full">
+          {suspects.length > 0 && (
+            <section aria-label="异常线路" className={cn(box, 'overflow-hidden')}>
+              <div className="flex items-center gap-2 px-4 pb-1 pt-3 text-[13px] font-semibold"><Dot tone="bad" />{suspects.length} 处{suspects.every((s) => !s.kind.startsWith('node_')) ? '异常线路' : '故障'}</div>
+              {suspects.slice(0, 5).map((s, i) => {
+                const isNode = s.kind.startsWith('node_');
+                const lasted = isNode ? '' : lastedText(events, s.node, s.peer);
                 return (
-                  <tr key={addr} onClick={() => update({ view: 'all', qAddr: focused ? '' : addr })}
-                    style={focused ? { background: '#f1f3f5' } : undefined}>
-                    <td>
-                      <Box component="span" sx={{ fontWeight: focused ? 700 : 500, color: focused ? palette.primary : 'inherit' }}>
-                        {model.nodes[addr].name}
-                      </Box><br />
-                      <Mono sx={{ fontSize: 11, color: palette.text3 }}>{addr}</Mono>
-                    </td>
-                    <td style={{ textAlign: 'right' }}>
-                      {s.st === 'pending' && <Spinner />}
-                      {s.st === 'ok' && <Badge tone="green" dot>在线</Badge>}
-                      {s.st === 'fail' && <Badge tone="red" dot>不可达</Badge>}
-                    </td>
-                  </tr>
+                  <button key={`${s.kind}|${s.node}|${s.peer || i}`} type="button" title={plainEvidence(s)} disabled={!s.ip}
+                    onClick={() => { if (isNode || !s.peer_ip) { if (s.ip !== focusAddr) select(s.ip); } else setDiag({ from: s.ip, to: s.peer_ip, fromName: s.node, toName: s.peer }); }}
+                    className="block w-full px-4 py-2 text-left outline-none last:pb-3 hover:bg-accent/60 focus-visible:bg-accent">
+                    <span className="block truncate font-mono text-xs font-semibold">{isNode ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`}</span>
+                    <span className="block text-xs text-muted">{[lossOf(s) || s.kind_label, lasted && `持续 ${lasted}`].filter(Boolean).join('，')}</span>
+                  </button>
                 );
               })}
-            </tbody>
-          </Box>
-        </Panel>
-        <Button component="a" href="/alerts.html" onClick={(e) => { if (!e.metaKey && !e.ctrlKey) { e.preventDefault(); navigate('/alerts.html'); } }}
-          variant="outlined" fullWidth sx={{ py: '8px', fontSize: 13.5 }}>
-          查看报警记录 →
-        </Button>
-      </Box>
+            </section>
+          )}
+          {failCount > 0 && (
+            <div className={cn(box, 'flex items-center gap-2 px-4 py-2.5 text-xs text-warn')}>
+              <span className="flex-1">{failCount} / {sources.length} 个探测节点没有返回状态，部分连线可能不是最新的</span>
+              <Button onClick={() => tw.refresh()}>重试</Button>
+            </div>
+          )}
+        </div>
+      </div>
 
-      <DiagDialog diag={diag} range={tw.range} selfAddr={cfg.Addr} port={cfg.Port} onClose={() => setDiag(null)} />
-    </Box>
-    </>
+      {/* 切换全屏会换挂载点, 用 key 重建, 否则关闭动画中断会残留一层透明遮罩 */}
+      <Popover key={isFs ? 'fs' : 'page'} open={!!pop} anchorEl={pop} onClose={() => setPop(null)} container={container}
+        anchorOrigin={{ vertical: 'top', horizontal: 'right' }} transformOrigin={{ vertical: 'bottom', horizontal: 'right' }}
+        slotProps={{ paper: { sx: { mt: '-8px', width: 'min(320px, calc(100vw - 24px))' } } }}>
+        <div className="flex flex-col gap-3 p-4 text-[13px]">
+          <Autocomplete size="small" disableClearable autoHighlight disabled={grouped} disablePortal
+            options={nodeOptions} value={focusAddr} getOptionLabel={(a) => (a ? model.nodes[a].name : '不选中节点')}
+            onChange={(_, v) => { if (v !== focusAddr) select(v); }}
+            renderOption={(props, a) => { const { key, ...rest } = props; return <li key={a || '__all'} {...rest}>{a ? model.nodes[a].name : '不选中节点'}</li>; }}
+            renderInput={(params) => <TextField {...params} label="查看节点" placeholder="搜索节点" />} />
+          {model.groupNames.length >= 2 && (
+            <select aria-label="视图" value={state.view} onChange={(e) => update({ view: e.target.value })} className={field}>
+              <option value="all">显示全部节点</option><option value="group">按分组聚合</option>
+            </select>
+          )}
+          <select aria-label="分组" value={state.group} disabled={grouped} onChange={(e) => update({ group: e.target.value })} className={field}>
+            <option value="">全部分组</option>
+            {model.groupNames.map((g) => <option key={g} value={g}>{g}</option>)}
+          </select>
+          <label className="flex cursor-pointer items-center justify-between">只看异常<input type="checkbox" className="size-4 accent-primary" checked={state.badOnly} onChange={(e) => update({ badOnly: e.target.checked })} /></label>
+          <label className="flex cursor-pointer items-center justify-between">声音报警<input type="checkbox" className="size-4 accent-primary" checked={sound} onChange={onSound} /></label>
+          <div className="-mx-4 max-h-52 overflow-y-auto border-y border-line py-1">
+            {sources.map((a) => {
+              const x = (status[a] || {}).st;
+              return (
+                <button key={a} type="button" onClick={() => { if (a !== focusAddr) select(a); setPop(null); }} className={cn('flex h-8 w-full items-center gap-2 px-4 text-left outline-none hover:bg-accent focus-visible:bg-accent', a === focusAddr && 'bg-accent')}>
+                  <Dot tone={x === 'ok' ? 'ok' : x === 'fail' ? 'bad' : 'neutral'} /><span className="flex-1 truncate font-mono text-xs">{model.nodes[a].name}</span><span className="text-xs text-muted">{x === 'ok' ? '在线' : x === 'fail' ? '无法访问' : '查询中'}</span>
+                </button>
+              );
+            })}
+          </div>
+          <Button onClick={() => navigate('/alerts.html')}>查看报警记录</Button>
+        </div>
+      </Popover>
+      <DiagDialog container={container} diag={diag} range={tw.range} selfAddr={cfg.Addr} port={cfg.Port} onClose={() => setDiag(null)} />
+    </div>
   );
 }

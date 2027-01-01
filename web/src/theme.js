@@ -21,8 +21,8 @@ export const palette = {
 
 export const shadow = '0 1px 2px rgba(20, 24, 31, .04)';
 export const shadowLg = '0 10px 30px rgba(20, 24, 31, .14)';
-export const font = '-apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "微软雅黑", Arial, sans-serif';
-export const mono = 'ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
+export const font = '"Inter Variable", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, "Helvetica Neue", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "微软雅黑", Arial, sans-serif';
+export const mono = '"JetBrains Mono Variable", ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace';
 
 export const theme = createTheme({
   palette: {

@@ -1,148 +1,141 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, Button, Dialog, DialogContent, DialogTitle, IconButton, Stack, Tab, Tabs, TextField, Typography, useMediaQuery } from '@mui/material';
-import CloseIcon from '@mui/icons-material/Close';
+import { Dialog, useMediaQuery } from '@mui/material';
+import { ChevronDown, X } from 'lucide-react';
 import EChart from './EChart';
-import { Badge, Spinner } from './ui';
+import { Spinner } from './ui';
 import { useToast } from './Feedback';
-import { aggregationHint, bigChartOption } from '../charts';
-import { fmtBeijing, fmtMs, fromInputTime, getJSON, nestedQs, pingUrlWithRange, rangeFromPreset, toInputTime } from '../api';
-import { mono, palette } from '../theme';
+import { Button } from './shadcn/button';
+import { Dot, Segmented, Tag } from './shadcn/primitives';
+import { aggregationHint, alignSeries, linkChartOption, trimTrailingGap } from '../charts';
+import { fmtBeijing, fmtMs, fromInputTime, getJSON, pingUrlWithRange, rangeFromPreset, sanitizeSeries, toInputTime } from '../api';
+import { DEFAULT_PRESETS } from './TimeFilter';
+import { DiagBody } from '../pages/topology/DiagDialog';
+import { palette } from '../theme';
+import { cn } from '../lib/utils';
 
-const timeGroup = { display: 'flex', alignItems: 'center', gap: 1.25, '@media (max-width:600px)': { width: '100%' } };
-const timeInput = { width: 200, '@media (max-width:600px)': { flex: 1, width: 'auto' } };
 const toMs = (s) => new Date(String(s).replace(' ', 'T') + '+08:00').getTime();
 const coarsePointer = () => typeof window !== 'undefined' && window.matchMedia && window.matchMedia('(pointer: coarse)').matches;
+const BLUE = '#0b84c6';
 
-function calcSummary(d) {
-  if (!d || !Array.isArray(d.avgdelay) || d.avgdelay.length === 0) return null;
-  let sumD = 0; let okN = 0; let maxD = 0; let sumL = 0; let maxL = 0; let lossN = 0;
-  const n = d.avgdelay.length;
-  for (let i = 0; i < n; i++) {
-    const rawL = d.losspk && d.losspk[i];
-    const rawA = d.avgdelay[i];
-    const hasL = rawL !== undefined && rawL !== null && rawL !== '' && rawL !== '-';
-    const hasA = rawA !== undefined && rawA !== null && rawA !== '' && rawA !== '-';
-    const l = hasL ? Number(rawL) : NaN;
-    const avg = hasA ? Number(rawA) : NaN;
-    if (Number.isFinite(l)) {
-      sumL += l;
-      lossN++;
-      if (l > maxL) maxL = l;
-    }
-    if ((!Number.isFinite(l) || l < 100) && Number.isFinite(avg) && avg > 0) {
-      sumD += avg;
-      okN++;
-      if (avg > maxD) maxD = avg;
-    }
-  }
-  const validPoints = Math.max(lossN, okN);
-  if (validPoints === 0) return null;
-  return {
-    avgDelay: okN ? sumD / okN : 0,
-    maxDelay: maxD,
-    avgLoss: lossN ? sumL / lossN : 0,
-    maxLoss: maxL,
-    points: validPoints,
-  };
+// 时间段正好是「到现在为止的 N 分钟」时归到对应预设, 否则算自定义
+function presetOf(r) {
+  if (!r.start || !r.end || Math.abs(Date.now() - toMs(r.end)) > 5 * 60000) return 'custom';
+  const mins = Math.round((toMs(r.end) - toMs(r.start)) / 60000);
+  const hit = DEFAULT_PRESETS.find((p) => Math.abs(p.v - mins) <= 1);
+  return hit ? hit.v : 'custom';
+}
+
+function summarize(d) {
+  if (!d || !Array.isArray(d.avgdelay)) return null;
+  const nums = (k) => sanitizeSeries(d[k]).filter((v) => v != null);
+  const loss = sanitizeSeries(d.losspk);
+  // 全丢的采样点没有延迟, 不计入均值
+  const avg = sanitizeSeries(d.avgdelay).filter((v, i) => v != null && v > 0 && !(loss[i] >= 100));
+  const ls = loss.filter((v) => v != null);
+  if (!avg.length && !ls.length) return null;
+  const mean = (a) => (a.length ? a.reduce((x, y) => x + y, 0) / a.length : null);
+  const max = (a) => a.reduce((x, y) => Math.max(x, y), 0);
+  return { avg: mean(avg), max: max([...nums('maxdelay'), ...avg]), loss: mean(ls) || 0, peakLoss: max(ls), jitter: mean(nums('jitter')) };
+}
+
+function ruleText(d) {
+  const r = d.rule || {};
+  const parts = [];
+  if (Number(r.Thdavgdelay) > 0) parts.push(`延迟 ≥ ${r.Thdavgdelay} ms`);
+  if (Number(r.Thdloss) > 0) parts.push(`丢包 ≥ ${r.Thdloss}%`);
+  if (Number(r.Thdjitter) > 0) parts.push(`抖动 ≥ ${r.Thdjitter} ms`);
+  return parts.length ? `${parts.join(' 或 ')}，满 ${d.occ} 次` : '未设置阈值';
 }
 
 /**
  * 历史曲线弹窗。
- * chart = { title, apiurl, start, end, reverseUrl?, reverseTitle?, diagUrl?, fromName?, toName? }
+ * chart = { title, apiurl, start, end, reverseUrl?, diagUrl? }; title 形如「A → B (ip)」
  */
 export default function PingChartDialog({ chart, onClose }) {
   const toast = useToast();
-  const [tab, setTab] = useState('fwd'); // 'fwd' | 'bi' | 'diag'
+  const [mode, setMode] = useState('fwd'); // 'fwd' | 'rev' | 'bi'
   const [range, setRange] = useState({ start: '', end: '' });
-  const [data, setData] = useState(null);
-  const [revData, setRevData] = useState(null);
-  const [diagData, setDiagData] = useState(null);
+  const [draft, setDraft] = useState(null); // 自定义时间的输入, null = 未展开
+  const [fwd, setFwd] = useState(null);
+  const [rev, setRev] = useState(null);
+  const [diag, setDiag] = useState(null);
+  const [showDiag, setShowDiag] = useState(false);
   const [loading, setLoading] = useState(false);
-  const [revLoading, setRevLoading] = useState(false);
-  const [diagLoading, setDiagLoading] = useState(false);
-  const [hint, setHint] = useState('');
   const [stack, setStack] = useState([]);
+  const [hidden, setHidden] = useState(() => new Set(['max', 'min', 'jitter']));
   const origin = useRef(null);
-  const chartRef = useRef(null);
-  const dataRef = useRef(null);
-  const rangeRef = useRef(range);
-  rangeRef.current = range;
-  const touch = useMemo(coarsePointer, []);
-
-  const hasReverse = !!(chart && chart.reverseUrl);
-  const hasDiag = !!(chart && chart.diagUrl);
-
   const seq = useRef(0);
-  const load = (apiurl, start, end) => {
+  const live = useRef({});
+  const touch = useMemo(coarsePointer, []);
+  const fullScreen = useMediaQuery('(max-width:600px)');
+  const hasReverse = !!(chart && chart.reverseUrl);
+
+  const load = (r) => {
     const my = ++seq.current;
+    setRange(r);
     setLoading(true);
-    setHint('');
-    getJSON(pingUrlWithRange(apiurl, start, end), { timeout: 60000 })
-      .then((d) => { if (my === seq.current) { dataRef.current = d; setData(d); setHint(aggregationHint(d.step)); } })
-      .catch(() => { if (my === seq.current) toast('获取数据失败（时间跨度过大或节点超时）', 'err'); })
-      .finally(() => { if (my === seq.current) setLoading(false); });
-  };
-
-  const loadReverse = (revUrl, start, end) => {
-    if (!revUrl) return;
-    setRevLoading(true);
-    getJSON(pingUrlWithRange(revUrl, start, end), { timeout: 60000 })
-      .then((d) => setRevData(d))
-      .catch(() => setRevData({ _err: true }))
-      .finally(() => setRevLoading(false));
-  };
-
-  const loadDiag = (diagUrl, start, end) => {
-    if (!diagUrl) return;
-    setDiagLoading(true);
-    const sep = diagUrl.includes('?') ? '&' : '?';
-    const isProxy = diagUrl.includes('/api/proxy.json');
-    const qs = start && end
-      ? (isProxy ? nestedQs('/api/proxy.json', `?start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`).replace(/^\?/, sep === '&' ? '%26' : '?') : `${sep}start=${encodeURIComponent(start)}&end=${encodeURIComponent(end)}`)
-      : '';
-    getJSON(diagUrl + qs, { timeout: 15000 })
-      .then((d) => setDiagData(d))
-      .catch(() => setDiagData({ _err: true }))
-      .finally(() => setDiagLoading(false));
+    const get = (url) => getJSON(pingUrlWithRange(url, r.start, r.end), { timeout: 60000 });
+    const jobs = [get(chart.apiurl).then((d) => { if (my === seq.current) setFwd(d); })
+      .catch(() => { if (my === seq.current) { setFwd(null); toast('获取数据失败（时间跨度过大或节点超时）', 'err'); } })];
+    if (chart.reverseUrl) jobs.push(get(chart.reverseUrl).then((d) => { if (my === seq.current) setRev(d); }).catch(() => { if (my === seq.current) setRev({ _err: true }); }));
+    Promise.all(jobs).then(() => { if (my === seq.current) setLoading(false); });
   };
 
   useEffect(() => {
-    if (!chart) { seq.current++; return; }
+    if (!chart) { seq.current++; return undefined; }
     const r = chart.start && chart.end ? { start: chart.start, end: chart.end } : rangeFromPreset(120);
     origin.current = r;
-    setTab('fwd');
-    setStack([]);
-    setRange(r);
-    setData(null);
-    setRevData(null);
-    setDiagData(null);
-    dataRef.current = null;
-    load(chart.apiurl, r.start, r.end);
+    setMode(chart.reverseUrl ? 'bi' : 'fwd');
+    setStack([]); setDraft(null); setFwd(null); setRev(null); setDiag(null); setShowDiag(false);
+    load(r);
+    if (!chart.diagUrl) return undefined;
+    const ctrl = new AbortController();
+    getJSON(chart.diagUrl, { timeout: 15000, signal: ctrl.signal })
+      .then((d) => setDiag(d.status === 'true' ? d : { _err: d.info || '查询失败' }))
+      .catch(() => { if (!ctrl.signal.aborted) setDiag({ _err: '源节点不可达' }); });
+    return () => ctrl.abort();
   }, [chart]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  useEffect(() => {
-    if (!chart || !range.start || !range.end) return;
-    if (tab === 'bi' && hasReverse && !revData && !revLoading) {
-      loadReverse(chart.reverseUrl, range.start, range.end);
-    }
-    if (tab === 'diag' && hasDiag && !diagData && !diagLoading) {
-      loadDiag(chart.diagUrl, range.start, range.end);
-    }
-  }, [tab, chart, hasReverse, hasDiag]); // eslint-disable-line react-hooks/exhaustive-deps
+  const revOk = rev && !rev._err ? rev : null;
+  const main = useMemo(() => trimTrailingGap(mode === 'rev' ? revOk : fwd), [mode, fwd, revOk]);
+  live.current = { main, range };
 
-  const option = useMemo(() => bigChartOption(data), [data]);
-  const revOption = useMemo(() => (revData && !revData._err ? bigChartOption(revData) : null), [revData]);
-  const fwdSum = useMemo(() => calcSummary(data), [data]);
-  const revSum = useMemo(() => (revData && !revData._err ? calcSummary(revData) : null), [revData]);
+  const items = useMemo(() => {
+    if (mode === 'bi') {
+      return [
+        { id: 'fwd', name: '正向延迟', color: palette.primary, kind: 'ms', key: 'avgdelay' },
+        { id: 'rev', name: '反向延迟', color: BLUE, kind: 'ms', key: 'avgdelay', other: true },
+        { id: 'floss', name: '正向丢包', color: palette.red, kind: 'loss', key: 'losspk' },
+        { id: 'rloss', name: '反向丢包', color: '#e58a2f', kind: 'loss', key: 'losspk', other: true },
+      ];
+    }
+    return [
+      { id: 'avg', name: '平均延迟', color: mode === 'rev' ? BLUE : palette.primary, kind: 'ms', key: 'avgdelay' },
+      { id: 'max', name: '最大延迟', color: '#8b7bd8', kind: 'ms', key: 'maxdelay' },
+      { id: 'min', name: '最小延迟', color: '#86c9a0', kind: 'ms', key: 'mindelay' },
+      { id: 'jitter', name: '抖动', color: palette.yellow, kind: 'ms', key: 'jitter' },
+      { id: 'loss', name: '丢包', color: palette.red, kind: 'loss', key: 'losspk' },
+    ];
+  }, [mode]);
 
+  const option = useMemo(() => {
+    const lc = (main && main.lastcheck) || [];
+    return linkChartOption({
+      lastcheck: lc, slider: touch,
+      series: items.filter((s) => !hidden.has(s.id)).map((s) => ({ ...s, values: s.other ? alignSeries(lc, revOk, s.key) : (main && main[s.key]) || [] })),
+    });
+  }, [main, revOk, items, hidden, touch]);
+  const sum = useMemo(() => summarize(main), [main]);
+
+  const chartRef = useRef(null);
   useEffect(() => {
     const c = chartRef.current && chartRef.current.instance;
-    if (!c || touch || tab !== 'fwd') return;
+    if (!c || touch) return;
     c.dispatchAction({ type: 'takeGlobalCursor', key: 'brush', brushOption: { brushType: 'lineX', brushMode: 'single' } });
-  }, [option, touch, tab]);
+  }, [option, touch]);
 
   const zoomTo = (i0, i1) => {
-    const d = dataRef.current;
+    const { main: d, range: cur } = live.current;
     const lc = (d && d.lastcheck) || [];
     if (!chart || lc.length < 2) return;
     const a = Math.max(0, Math.min(i0, i1));
@@ -150,34 +143,22 @@ export default function PingChartDialog({ chart, onClose }) {
     if (b - a < 1 || (a === 0 && b === lc.length - 1)) return;
     const step = (parseInt(d.step, 10) || 10) * 1000;
     const startMs = Math.floor(toMs(lc[a]) / 60000) * 60000;
-    let endMs = Math.ceil((toMs(lc[b]) + step) / 60000) * 60000;
-    if (endMs - startMs < 2 * 60000) endMs = startMs + 2 * 60000;
+    const endMs = Math.max(Math.ceil((toMs(lc[b]) + step) / 60000) * 60000, startMs + 2 * 60000);
     const next = { start: fmtBeijing(new Date(startMs)), end: fmtBeijing(new Date(endMs)) };
-    const cur = rangeRef.current;
     if (next.start === cur.start && next.end === cur.end) return;
     setStack((s) => [...s, cur]);
-    setRange(next);
-    setRevData(null);
-    setDiagData(null);
-    load(chart.apiurl, next.start, next.end);
-    if (tab === 'bi' && hasReverse) loadReverse(chart.reverseUrl, next.start, next.end);
+    load(next);
   };
-  const goto = (r) => {
-    setRange(r);
-    setRevData(null);
-    setDiagData(null);
-    if (chart) {
-      load(chart.apiurl, r.start, r.end);
-      if (tab === 'bi' && hasReverse) loadReverse(chart.reverseUrl, r.start, r.end);
-      if (tab === 'diag' && hasDiag) loadDiag(chart.diagUrl, r.start, r.end);
-    }
+  const jump = (r) => { origin.current = r; setStack([]); load(r); };
+  const pick = (v) => {
+    if (v === 'custom') { setDraft(range); return; }
+    setDraft(null);
+    jump(rangeFromPreset(v));
   };
-  const back = () => {
-    if (!stack.length) return;
-    goto(stack[stack.length - 1]);
-    setStack(stack.slice(0, -1));
+  const applyDraft = () => {
+    if (!draft.start || !draft.end || draft.start >= draft.end) { toast('请选择正确的起止时间', 'err'); return; }
+    jump(draft);
   };
-  const reset = () => { setStack([]); if (origin.current) goto(origin.current); };
 
   const onEvents = useMemo(() => ({
     brushEnd: (p, c) => {
@@ -186,153 +167,102 @@ export default function PingChartDialog({ chart, onClose }) {
       if (area && area.coordRange) zoomTo(Math.round(area.coordRange[0]), Math.round(area.coordRange[1]));
     },
     datazoom: (p, c) => {
-      const lc = (dataRef.current && dataRef.current.lastcheck) || [];
+      const n = ((live.current.main && live.current.main.lastcheck) || []).length - 1;
       const z = (c.getOption().dataZoom || [])[0];
-      if (!z || lc.length < 2) return;
-      const n = lc.length - 1;
-      const i0 = z.startValue != null ? z.startValue : Math.round((z.start / 100) * n);
-      const i1 = z.endValue != null ? z.endValue : Math.round((z.end / 100) * n);
-      zoomTo(i0, i1);
+      if (!z || n < 1) return;
+      zoomTo(z.startValue != null ? z.startValue : Math.round((z.start / 100) * n), z.endValue != null ? z.endValue : Math.round((z.end / 100) * n));
     },
   }), [chart]); // eslint-disable-line react-hooks/exhaustive-deps
 
-  const fullScreen = useMediaQuery('(max-width:600px)');
+  const [, name, ip] = /^(.*?)(?:\s*\(([^)]*)\))?$/.exec((chart && chart.title) || '') || [];
+  const ruleOk = diag && !diag._err;
+  const alerting = ruleOk && diag.verdict === 'alerting';
+  const status = !ruleOk ? null : alerting
+    ? ['bad', diag.bad_loss > 0 ? '丢包超阈值' : diag.bad_delay > 0 ? '延迟超阈值' : '抖动超阈值']
+    : diag.muted ? ['warn', '已屏蔽'] : ['ok', '未触发报警'];
+  const showRule = chart && chart.diagUrl && mode !== 'rev';
+  const num = (v) => (v == null ? '-' : fmtMs(v));
+  const stats = [
+    ['平均延迟', sum ? `${num(sum.avg)} ms` : '-'],
+    ['最大延迟', sum ? `${num(sum.max)} ms` : '-'],
+    ['丢包', sum ? `${sum.loss.toFixed(sum.loss > 0 && sum.loss < 1 ? 2 : 1)} %` : '-', sum && sum.peakLoss > 0 ? `最高 ${sum.peakLoss.toFixed(1)} %` : ''],
+    ['抖动', sum && sum.jitter != null ? `${num(sum.jitter)} ms` : '-'],
+  ];
+  const input = 'h-[30px] min-w-0 rounded-[7px] border border-border bg-card px-2 text-[13px] max-[600px]:h-9 max-[600px]:flex-1';
+  const empty = !loading && !((main && main.lastcheck) || []).length;
+  const hint = [touch ? '拖动滑块可放大' : '在图上按住拖动可放大', aggregationHint(main && main.step)].filter(Boolean).join(' · ');
+
   return (
-    <Dialog open={!!chart} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth={false} PaperProps={{ sx: { maxWidth: 1240 } }}>
-      <DialogTitle sx={{ display: 'flex', alignItems: 'center', borderBottom: `1px solid ${palette.border}`, py: 1.5, px: 2.5, gap: 1.5 }}>
-        <Box component="span" sx={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', fontWeight: 700 }}>
-          {chart ? chart.title : '历史曲线'}
-        </Box>
-        {fwdSum && (
-          <Stack direction="row" gap={1} sx={{ display: { xs: 'none', md: 'flex' }, flexShrink: 0 }}>
-            <Badge tone="indigo">均值 {fmtMs(fwdSum.avgDelay)}ms</Badge>
-            <Badge tone={fwdSum.maxLoss >= 5 ? 'red' : fwdSum.maxLoss > 0 ? 'yellow' : 'green'}>
-              峰值丢包 {fwdSum.maxLoss.toFixed(1)}%
-            </Badge>
-          </Stack>
+    <Dialog open={!!chart} onClose={onClose} fullScreen={fullScreen} fullWidth maxWidth={false} PaperProps={{ sx: { maxWidth: 900 } }} aria-label="链路历史曲线">
+      <div className="flex min-h-[52px] items-center gap-2.5 border-b border-line px-5 max-[600px]:px-3.5">
+        <h2 className="min-w-0 truncate font-mono text-[15px] font-semibold" title={ip}>{name}</h2>
+        {status && <Tag tone={status[0]}>{status[1]}</Tag>}
+        {loading && <Spinner />}
+        <span className="flex-1" />
+        <Button variant="ghost" size="icon" onClick={onClose} aria-label="关闭"><X /></Button>
+      </div>
+      <div className="overflow-y-auto">
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 px-5 pt-4 max-[600px]:px-3.5">
+          {hasReverse && <Segmented label="方向" value={mode} onChange={setMode} options={[{ v: 'fwd', label: '正向' }, { v: 'rev', label: '反向' }, { v: 'bi', label: '正反对照' }]} />}
+          <Segmented label="时间范围" value={draft ? 'custom' : presetOf(range)} onChange={pick} options={[...DEFAULT_PRESETS, { v: 'custom', label: '自定义' }]} />
+          <div className="ml-auto flex flex-wrap items-center gap-x-3 gap-y-1 max-[600px]:ml-0">
+            {items.map((s) => {
+              const off = hidden.has(s.id);
+              return (
+                <button key={s.id} type="button" aria-pressed={!off} title={off ? `显示${s.name}` : `隐藏${s.name}`}
+                  onClick={() => setHidden((h) => { const n = new Set(h); if (off) n.delete(s.id); else n.add(s.id); return n; })}
+                  className={cn('flex items-center gap-1.5 whitespace-nowrap rounded text-xs text-foreground outline-none focus-visible:ring-2 focus-visible:ring-primary/40', off && 'text-muted opacity-60')}>
+                  <span className="size-[7px] rounded-full" style={{ background: off ? '#c9ced6' : s.color }} />{s.name}
+                </button>
+              );
+            })}
+          </div>
+          {draft && (
+            <div className="flex w-full flex-wrap items-center gap-1.5">
+              <input type="datetime-local" aria-label="开始时间（北京时间）" className={input} value={toInputTime(draft.start)} onChange={(e) => setDraft((d) => ({ ...d, start: fromInputTime(e.target.value) }))} />
+              <span className="text-muted">~</span>
+              <input type="datetime-local" aria-label="结束时间（北京时间）" className={input} value={toInputTime(draft.end)} onChange={(e) => setDraft((d) => ({ ...d, end: fromInputTime(e.target.value) }))} />
+              <Button variant="default" onClick={applyDraft}>应用</Button>
+            </div>
+          )}
+        </div>
+        <div className="relative h-[330px] px-4 pt-2 max-[600px]:h-[300px] max-[600px]:px-2">
+          <EChart ref={chartRef} option={option} onEvents={onEvents} height="100%" initOpts={{ renderer: 'canvas', useDirtyRect: true }} />
+          {empty && <div className="absolute inset-0 grid place-items-center text-[13px] text-muted">{mode === 'rev' ? '反向没有探测数据' : '该时间段没有数据'}</div>}
+        </div>
+        <div className="flex min-h-9 flex-wrap items-center gap-2 px-5 pb-2 pt-1 text-xs text-muted max-[600px]:px-3.5">
+          <span>{hint}</span>
+          {mode === 'bi' && rev && rev._err && <span className="text-warn">反向数据获取失败</span>}
+          <span className="flex-1" />
+          {stack.length > 0 && (
+            <>
+              <span className="tabular-nums">{range.start} ~ {range.end}</span>
+              <Button onClick={() => { load(stack[stack.length - 1]); setStack(stack.slice(0, -1)); }}>返回上一级</Button>
+              <Button variant="ghost" onClick={() => { setStack([]); load(origin.current); }}>重置</Button>
+            </>
+          )}
+        </div>
+        <div className={cn('grid border-t border-line max-[700px]:grid-cols-2', showRule ? 'grid-cols-[repeat(4,1fr)_1.5fr]' : 'grid-cols-4')}>
+          {stats.map(([k, v, sub]) => (
+            <div key={k} className="min-w-0 border-r border-line px-5 py-3 max-[700px]:border-b max-[700px]:px-3.5">
+              <div className="text-xs text-muted">{k}</div>
+              <div className="truncate text-[13px] font-semibold tabular-nums">{v}{sub && <span className="ml-1.5 text-xs font-normal text-muted">{sub}</span>}</div>
+            </div>
+          ))}
+          {showRule && (
+            <button type="button" aria-expanded={showDiag} disabled={!diag} onClick={() => setShowDiag((v) => !v)}
+              className="min-w-0 px-5 py-3 text-left outline-none hover:bg-accent/60 focus-visible:bg-accent max-[700px]:col-span-2 max-[700px]:px-3.5">
+              <span className="flex items-center gap-1 text-xs text-muted">报警规则<ChevronDown className={cn('size-3.5 transition-transform', showDiag && 'rotate-180')} /></span>
+              <span className="block text-[13px] font-semibold">{!diag ? '查询中' : diag._err || ruleText(diag)}</span>
+            </button>
+          )}
+        </div>
+        {showRule && showDiag && diag && (
+          <div className="border-t border-line px-5 py-4 text-[13px] max-[600px]:px-3.5">
+            {diag._err ? <span className="flex items-center gap-2"><Dot tone="neutral" />{diag._err}</span> : <DiagBody d={diag} />}
+          </div>
         )}
-        <IconButton size="small" onClick={onClose} aria-label="关闭"><CloseIcon fontSize="small" /></IconButton>
-      </DialogTitle>
-      {(hasReverse || hasDiag) && (
-        <Tabs value={tab} onChange={(_, v) => setTab(v)} sx={{ px: 2.5, minHeight: 38, borderBottom: `1px solid ${palette.border}`, '& .MuiTab-root': { minHeight: 38, py: 0.75, fontSize: 13, fontWeight: 600 } }}>
-          <Tab value="fwd" label="正向趋势" />
-          {hasReverse && <Tab value="bi" label="正反向对照" />}
-          {hasDiag && <Tab value="diag" label="告警规则判定" />}
-        </Tabs>
-      )}
-      <DialogContent sx={{ p: '20px !important', '@media (max-width:900px)': { p: '14px !important' } }}>
-        <Stack direction="row" alignItems="center" gap={1.25} flexWrap="wrap" sx={{ mb: 2 }}>
-          <Box sx={timeGroup}>
-            <Typography sx={{ fontSize: 12.5, color: palette.text3, flex: 'none' }}>开始</Typography>
-            <TextField size="small" type="datetime-local" value={toInputTime(range.start)} sx={timeInput}
-              onChange={(e) => setRange((r) => ({ ...r, start: fromInputTime(e.target.value) }))} />
-          </Box>
-          <Box sx={timeGroup}>
-            <Typography sx={{ fontSize: 12.5, color: palette.text3, flex: 'none' }}>结束</Typography>
-            <TextField size="small" type="datetime-local" value={toInputTime(range.end)} sx={timeInput}
-              onChange={(e) => setRange((r) => ({ ...r, end: fromInputTime(e.target.value) }))} />
-          </Box>
-          <Button size="small" variant="contained" onClick={() => {
-            if (!chart) return;
-            origin.current = range;
-            setStack([]);
-            goto(range);
-          }}>查询</Button>
-          {stack.length > 0 && <>
-            <Button size="small" variant="outlined" onClick={back}>返回上一级</Button>
-            <Button size="small" variant="text" onClick={reset}>重置</Button>
-          </>}
-          <Box sx={{ flex: 1 }} />
-          {tab === 'fwd' && <Typography sx={{ fontSize: 12, color: palette.text3 }}>{touch ? '拖动下方滑块可放大' : '在图上按住拖动可框选放大'}</Typography>}
-          {hint && <Typography sx={{ fontSize: 12, color: palette.text3 }}>{hint}</Typography>}
-          {(loading || revLoading || diagLoading) && <Spinner />}
-        </Stack>
-
-        {tab === 'fwd' && fwdSum && (
-          <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(5, 1fr)', gap: 1, mb: 2, '@media (max-width:600px)': { gridTemplateColumns: 'repeat(3, 1fr)' } }}>
-            {[
-              ['均值延迟', `${fmtMs(fwdSum.avgDelay)} ms`, palette.primary],
-              ['峰值延迟', `${fmtMs(fwdSum.maxDelay)} ms`, palette.primary2],
-              ['平均丢包', `${fwdSum.avgLoss.toFixed(2)} %`, fwdSum.avgLoss > 0 ? palette.yellow : palette.green],
-              ['峰值丢包', `${fwdSum.maxLoss.toFixed(1)} %`, fwdSum.maxLoss >= 5 ? palette.red : fwdSum.maxLoss > 0 ? palette.yellow : palette.green],
-              ['采样点数', `${fwdSum.points}`, palette.text2],
-            ].map(([k, v, c]) => (
-              <Box key={k} sx={{ p: '8px 12px', borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
-                <Typography sx={{ fontSize: 11, color: palette.text3 }}>{k}</Typography>
-                <Typography sx={{ fontSize: 16, fontWeight: 800, fontFamily: mono, color: c, lineHeight: 1.2, mt: 0.25 }}>{v}</Typography>
-              </Box>
-            ))}
-          </Box>
-        )}
-        {tab === 'fwd' && (
-          <Box sx={{ height: 420, minHeight: 260, '@media (max-width:900px)': { height: 300 }, '@media (max-width:480px)': { height: 260 } }}>
-            <EChart ref={chartRef} option={option} onEvents={onEvents} height="100%" initOpts={{ renderer: 'canvas', useDirtyRect: true }} />
-          </Box>
-        )}
-
-        {tab === 'bi' && (
-          <Stack gap={2}>
-            <Box sx={{ p: 1.5, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
-              <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ mb: 1 }}>
-                <Badge tone="indigo">正向</Badge>
-                <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{chart?.title}</Typography>
-                {fwdSum && <Typography sx={{ fontSize: 12, color: palette.text2, fontFamily: mono }}>均值 {fmtMs(fwdSum.avgDelay)}ms · 峰值 {fmtMs(fwdSum.maxDelay)}ms · 均丢包 {fwdSum.avgLoss.toFixed(2)}%</Typography>}
-              </Stack>
-              <Box sx={{ height: 240 }}>
-                <EChart option={option} height="100%" initOpts={{ renderer: 'canvas', useDirtyRect: true }} />
-              </Box>
-            </Box>
-            <Box sx={{ p: 1.5, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
-              <Stack direction="row" alignItems="center" gap={1} flexWrap="wrap" sx={{ mb: 1 }}>
-                <Badge tone="green">反向</Badge>
-                <Typography sx={{ fontSize: 13, fontWeight: 700 }}>{chart?.reverseTitle || '反向链路'}</Typography>
-                {revSum && <Typography sx={{ fontSize: 12, color: palette.text2, fontFamily: mono }}>均值 {fmtMs(revSum.avgDelay)}ms · 峰值 {fmtMs(revSum.maxDelay)}ms · 均丢包 {revSum.avgLoss.toFixed(2)}%</Typography>}
-              </Stack>
-              {revData && revData._err ? (
-                <Typography sx={{ py: 4, textAlign: 'center', color: palette.text3, fontSize: 13 }}>反向节点无探测数据或连接超时</Typography>
-              ) : (
-                <Box sx={{ height: 240 }}>
-                  {revOption ? <EChart option={revOption} height="100%" initOpts={{ renderer: 'canvas', useDirtyRect: true }} /> : <Box sx={{ py: 6, textAlign: 'center' }}><Spinner /></Box>}
-                </Box>
-              )}
-            </Box>
-          </Stack>
-        )}
-
-        {tab === 'diag' && (
-          <Box sx={{ p: 2, borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fafbfb' }}>
-            {diagLoading && <Box sx={{ py: 4, textAlign: 'center' }}><Spinner /></Box>}
-            {!diagLoading && diagData && diagData._err && (
-              <Typography sx={{ color: palette.red, fontSize: 13 }}>获取告警判定详情失败（可能目标未配置告警规则或节点不可达）</Typography>
-            )}
-            {!diagLoading && diagData && !diagData._err && (
-              <Stack gap={1.5}>
-                <Stack direction="row" alignItems="center" gap={1.25} flexWrap="wrap">
-                  <Badge tone={diagData.alert ? 'red' : 'green'} dot>{diagData.alert ? '当前触发告警' : '规则判定正常'}</Badge>
-                  <Typography sx={{ fontSize: 13.5, fontWeight: 700 }}>{diagData.reason || (diagData.alert ? '存在指标越界' : '窗口内所有采样均在阈值内')}</Typography>
-                </Stack>
-                <Box sx={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fill, minmax(180px, 1fr))', gap: 1.25 }}>
-                  {[
-                    ['判定窗口', `${diagData.window || diagData.thdchecksec || '-'} 秒`],
-                    ['触发次数门槛', `≥ ${diagData.occ || diagData.thdoccnum || '-'} 次`],
-                    ['窗口采样数', `${diagData.samples ?? diagData.total ?? '-'} 个`],
-                    ['越界采样数', `${diagData.bad ?? diagData.breaches ?? '-'} 个`],
-                    ['延迟阈值', diagData.thdavgdelay ? `${diagData.thdavgdelay} ms` : '-'],
-                    ['丢包阈值', diagData.thdloss ? `${diagData.thdloss} %` : '-'],
-                    ['实测均延迟', diagData.avgdelay != null ? `${fmtMs(diagData.avgdelay)} ms` : '-'],
-                    ['实测均丢包', diagData.loss != null ? `${Number(diagData.loss).toFixed(2)} %` : '-'],
-                  ].map(([k, v]) => (
-                    <Box key={k} sx={{ p: '10px 12px', bgcolor: '#fff', borderRadius: 1.5, border: `1px solid ${palette.border}` }}>
-                      <Typography sx={{ fontSize: 11.5, color: palette.text3 }}>{k}</Typography>
-                      <Typography sx={{ fontSize: 15, fontWeight: 700, fontFamily: mono, mt: 0.25 }}>{v}</Typography>
-                    </Box>
-                  ))}
-                </Box>
-              </Stack>
-            )}
-          </Box>
-        )}
-      </DialogContent>
+      </div>
     </Dialog>
   );
 }

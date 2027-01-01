@@ -1,92 +1,38 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
-import { Box, IconButton, Tooltip, Typography } from '@mui/material';
-import AddIcon from '@mui/icons-material/Add';
-import RemoveIcon from '@mui/icons-material/Remove';
-import RestartAltIcon from '@mui/icons-material/RestartAlt';
-import FullscreenIcon from '@mui/icons-material/Fullscreen';
-import FullscreenExitIcon from '@mui/icons-material/FullscreenExit';
+import { Box, Typography } from '@mui/material';
+import { Maximize2, Minimize2, Minus, Plus, RotateCcw } from 'lucide-react';
 import { asnCached, asnLookup, asnShort } from '../../api';
-import { mono } from '../../theme';
+import { Button } from '../../components/shadcn/button';
+import { regionOf, sortByRegion } from '../../lib/regions';
+import { cityOf } from '../../lib/utils';
+import { mono, palette } from '../../theme';
 import { groupOf } from './graph';
 
-// 视图坐标系(980×680 紧凑宽屏比例, 圆环饱满占满画布, 四周预留充足外向标签空间, 绝不裁切、绝不与连线重叠)
-const VB_W = 980;
-const VB_H = 680;
-const CX = VB_W / 2;
-const CY = VB_H / 2 + 4;
-const RING_R = 228;
-
-// 按节点名称 IATA/城市前缀自动归类区域(未显式分组时也能自然聚类成地理扇区)
-const REGIONS = [
-  { id: 'cn', label: '中国大陆', color: '#0b84c6', re: /^(PEK|PVG|SHA|CAN|SZX|CTU|HGH|NKG|WUH|XIY|BJS|CSX|DLC|TSN)/i },
-  { id: 'hktw', label: '港澳台', color: '#5b5bd6', re: /^(HKG|TPE|MFM|KHH)/i },
-  { id: 'sea', label: '东南亚', color: '#0d9f6e', re: /^(SIN|SGP|KUL|BKK|SGN|CGK|MNL|HAN)/i },
-  { id: 'nea', label: '日韩', color: '#c2388a', re: /^(TYO|NRT|HND|OSA|KIX|SEL|ICN|PUS)/i },
-  { id: 'global', label: '欧美海外', color: '#d9822b', re: /^(LAX|SJC|SEA|NYC|EWR|IAD|DFW|ORD|MIA|FRA|LON|LHR|AMS|PAR|CDG|SYD|YYZ)/i },
-];
-const FALLBACK_REGION = { id: 'other', label: '其他节点', color: '#5b5bd6' };
-
-function regionOf(node) {
-  const name = (node && node.name) || '';
-  for (let i = 0; i < REGIONS.length; i++) {
-    if (REGIONS[i].re.test(name)) {
-      const r = REGIONS[i];
-      return { id: r.id, label: r.label, color: r.color };
-    }
-  }
-  return FALLBACK_REGION;
-}
-
-// 延迟色阶(深浅画布分别校色, 浅色下采用高对比宝石色系确保白底清晰锐利)
-function latencyColor(ms, bad, pending) {
-  if (bad) return '#d1293d';
-  if (pending) return '#cbd5e1';
-  if (ms == null || !(ms > 0)) return '#00873a';
-  if (ms < 30) return '#00873a';   // 同城/近距离 <30ms
-  if (ms < 80) return '#0b84c6';   // 国内/亚洲短途 30-80ms
-  if (ms < 150) return '#5b5bd6';  // 亚洲长途/跨洋 80-150ms
-  return '#d9822b';                // 跨洲远程 ≥150ms
-}
+// 视图坐标系: 宽屏贴近画布比例; 窄屏收窄画布并放大字号, 缩放后标签仍可读
+const WIDE = { W: 1180, H: 820, R: 285, font: 12.5, sub: 11.5, gap: 18 };
+const NARROW = { W: 640, H: 700, R: 190, font: 15, sub: 13, gap: 16 };
 
 function fmtDelay(ms) {
   if (ms == null || !(ms > 0)) return '-';
-  return ms < 10 ? `${ms.toFixed(1)}ms` : `${Math.round(ms)}ms`;
+  return ms < 10 ? `${ms.toFixed(1)} ms` : `${Math.round(ms)} ms`;
 }
 
-// 计算圆环上两点之间的柔美内收二次贝塞尔弧(自动避让中心徽标并消除毛线球锐角)
-function chordPath(x1, y1, x2, y2, a1, a2) {
-  let diff = Math.abs(a1 - a2);
-  if (diff > Math.PI) diff = 2 * Math.PI - diff;
-  const mx = (x1 + x2) / 2;
-  const my = (y1 + y2) / 2;
-  // 张角越大, 控制点越靠近圆心但保留柔和张力; 180°对径边做轻微法向偏移, 避免所有对径边死锁在同一像素点
-  const pull = 0.42 + 0.34 * (diff / Math.PI);
-  let cx = mx + (CX - mx) * pull;
-  let cy = my + (CY - my) * pull;
-  if (diff > Math.PI * 0.88) {
-    const dx = x2 - x1;
-    const dy = y2 - y1;
-    const len = Math.hypot(dx, dy) || 1;
-    cx += (-dy / len) * 28;
-    cy += (dx / len) * 28;
-  }
-  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${x2.toFixed(1)} ${y2.toFixed(1)}`;
-}
-
-// 圆弧 SVG 路径(用于节点环上的区域扇区微弧)
-function arcPath(r, startRad, endRad) {
-  const x1 = CX + r * Math.cos(startRad);
-  const y1 = CY + r * Math.sin(startRad);
-  const x2 = CX + r * Math.cos(endRad);
-  const y2 = CY + r * Math.sin(endRad);
-  let delta = endRad - startRad;
-  if (delta < 0) delta += 2 * Math.PI;
-  const large = delta > Math.PI ? 1 : 0;
-  return `M ${x1.toFixed(1)} ${y1.toFixed(1)} A ${r} ${r} 0 ${large} 1 ${x2.toFixed(1)} ${y2.toFixed(1)}`;
+// 两点间的弧线: 控制点拉向圆心, 同一节点出发的线先聚拢再散开
+function chordPath(u, v, C) {
+  const mx = (u.x + v.x) / 2;
+  const my = (u.y + v.y) / 2;
+  let cx = mx + (C.x - mx) * 0.74;
+  let cy = my + (C.y - my) * 0.74;
+  const dx = v.x - u.x;
+  const dy = v.y - u.y;
+  const len = Math.hypot(dx, dy) || 1;
+  // 接近直径的连线给一点法向偏移, 避免全部叠在圆心同一条直线上
+  if (Math.hypot(mx - C.x, my - C.y) < C.r * 0.2) { cx += (-dy / len) * 34; cy += (dx / len) * 34; }
+  return `M ${u.x.toFixed(1)} ${u.y.toFixed(1)} Q ${cx.toFixed(1)} ${cy.toFixed(1)} ${v.x.toFixed(1)} ${v.y.toFixed(1)}`;
 }
 
 export default function TopoCanvas({
-  model, st, state, metrics, onSelectNode, onClickEdge, onDrillGroup,
+  model, st, state, metrics, focusAddr, narrow, isFs, onToggleFs, onSelectNode, onClickEdge, onDrillGroup, controls,
 }) {
   const wrapRef = useRef(null);
   const [hoverNode, setHoverNode] = useState('');
@@ -95,24 +41,13 @@ export default function TopoCanvas({
   const [zoom, setZoom] = useState(1);
   const [pan, setPan] = useState({ x: 0, y: 0 });
   const [dragging, setDragging] = useState(false);
-  const [isFs, setIsFs] = useState(false);
   const dragStart = useRef(null);
   const [, setAsnTick] = useState(0);
 
-  useEffect(() => {
-    const onFs = () => setIsFs(document.fullscreenElement === wrapRef.current);
-    document.addEventListener('fullscreenchange', onFs);
-    return () => document.removeEventListener('fullscreenchange', onFs);
-  }, []);
-
-  const toggleFs = () => {
-    if (!wrapRef.current) return;
-    if (document.fullscreenElement === wrapRef.current) document.exitFullscreen().catch(() => {});
-    else if (wrapRef.current.requestFullscreen) wrapRef.current.requestFullscreen().catch(() => {});
-  };
-
   // 构建布局: 区分普通节点拓扑与分组聚合视图
+  const V = narrow ? NARROW : WIDE;
   const layout = useMemo(() => {
+    const C = { x: V.W / 2, y: V.H / 2, r: V.R };
     const isGroupView = state.view === 'group' && model.groupNames.length >= 2;
     if (isGroupView) {
       const gs = {};
@@ -142,7 +77,7 @@ export default function TopoCanvas({
         gList = gList.filter((g) => keep.has(g.id));
       }
       const nCount = gList.length;
-      const r = nCount <= 6 ? 190 : RING_R;
+      const r = nCount <= 6 ? V.R * 0.8 : V.R;
       const nodeMap = {};
       const placed = gList.map((g, i) => {
         const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(nCount, 1);
@@ -152,8 +87,8 @@ export default function TopoCanvas({
           id: g.id, name: `${g.name} (${g.count})`, rawName: g.name, addr: '',
           isGroup: true, count: g.count, probes: g.probes, badNodes: g.badNodes,
           innerTotal: inner ? inner.total : 0, innerBad: inner ? inner.bad : 0,
-          bad, pending: false, ctx: false, region: { id: 'grp', label: '分组', color: '#38bdf8' },
-          angle, x: CX + r * Math.cos(angle), y: CY + r * Math.sin(angle),
+          bad, pending: false, ctx: false, region: { id: 'grp', label: '分组', color: '#0b84c6' },
+          angle, x: C.x + r * Math.cos(angle), y: C.y + r * Math.sin(angle),
         };
         nodeMap[g.id] = item;
         return item;
@@ -166,10 +101,10 @@ export default function TopoCanvas({
           return {
             key: `${e.a}|${e.b}`, a: e.a, b: e.b, aName: u.rawName, bName: v.rawName,
             bad: e.bad > 0, pending: false, isGroup: true, total: e.total, badCount: e.bad,
-            d: chordPath(u.x, u.y, v.x, v.y, u.angle, v.angle),
+            d: chordPath(u, v, C),
           };
         });
-      return { isGroupView: true, nodes: placed, nodeMap, edges, regionArcs: [], badEdges: edges.filter((e) => e.bad).length, totalDirLinks: Object.keys(model.links).length, avgRtt: null };
+      return { isGroupView: true, nodes: placed, nodeMap, edges, badEdges: edges.filter((e) => e.bad).length };
     }
 
     // 节点视图: 先筛选可见节点
@@ -202,26 +137,18 @@ export default function TopoCanvas({
       vis = keep;
     }
 
-    // 按地理区域有序排列节点, 让同区域机房自然相邻
-    const regOrder = { cn: 0, hktw: 1, sea: 2, nea: 3, global: 4, other: 5 };
-    const visList = Object.keys(vis)
-      .map((addr) => ({ ...nodes[addr], ctx: vis[addr] === 2, region: regionOf(nodes[addr]) }))
-      .sort((a, b) => {
-        const ra = regOrder[a.region.id] ?? 9;
-        const rb = regOrder[b.region.id] ?? 9;
-        if (ra !== rb) return ra - rb;
-        return a.name.localeCompare(b.name);
-      });
-
+    // 同区域机房相邻; 起点转到左下, 中国大陆落在上方
+    const visList = sortByRegion(Object.keys(vis).map((addr) => ({ ...nodes[addr], ctx: vis[addr] === 2, region: regionOf(nodes[addr].name) })), (n) => n.name);
     const nCount = visList.length;
-    const r = nCount <= 6 ? 190 : RING_R;
+    const r = nCount <= 6 ? V.R * 0.8 : V.R;
+    const turn = Math.round((nCount * 8) / 18);
     const nodeMap = {};
     const placed = visList.map((n, i) => {
-      const angle = -Math.PI / 2 + (2 * Math.PI * i) / Math.max(nCount, 1);
+      const angle = -Math.PI / 2 + (2 * Math.PI * (i - turn)) / Math.max(nCount, 1);
       const item = {
         id: n.addr, addr: n.addr, name: n.name, group: n.group, source: n.source, missing: n.missing,
         ctx: n.ctx, region: n.region, bad: !!st.nodeBad[n.addr],
-        angle, x: CX + r * Math.cos(angle), y: CY + r * Math.sin(angle),
+        angle, x: C.x + r * Math.cos(angle), y: C.y + r * Math.sin(angle),
         badLinkCnt: 0,
       };
       nodeMap[n.addr] = item;
@@ -230,17 +157,12 @@ export default function TopoCanvas({
 
     // 合并双向链路 (A→B, B→A) 为单条丝滑弦弧, 彻底消灭 306 条重叠箭头毛线球
     const pairMap = {};
-    let totalDirLinks = 0;
-    let rttSum = 0;
-    let rttN = 0;
     Object.keys(links).forEach((k) => {
       const l = links[k];
       if (!nodeMap[l.from] || !nodeMap[l.to]) return;
       const lst = st.linkSt[k] || { bad: false, pending: true };
       if (state.badOnly && !lst.bad) return;
-      totalDirLinks++;
       const m = metrics && metrics[l.from] && metrics[l.from][l.to];
-      if (m && m.d > 0) { rttSum += m.d; rttN++; }
       const lo = l.from < l.to ? l.from : l.to;
       const hi = l.from < l.to ? l.to : l.from;
       const pk = `${lo}|${hi}`;
@@ -251,7 +173,7 @@ export default function TopoCanvas({
         e = pairMap[pk] = {
           key: pk, a: lo, b: hi, aName: u.name, bName: v.name,
           ab: null, ba: null, bad: false, pending: true,
-          d: chordPath(u.x, u.y, v.x, v.y, u.angle, v.angle),
+          d: chordPath(u, v, C),
         };
       }
       const dirInfo = { bad: lst.bad, pending: lst.pending, delay: m ? m.d : null, loss: m ? m.l : null, jitter: m ? m.j : null };
@@ -273,48 +195,16 @@ export default function TopoCanvas({
     // 健康边先画、告警边后画, 保证红线始终在最顶层
     edges.sort((x, y) => (x.bad ? 1 : 0) - (y.bad ? 1 : 0));
 
-    // 计算同区域连续节点对应的外圈微弧
-    const regionArcs = [];
-    if (nCount >= 4) {
-      const step = (2 * Math.PI) / nCount;
-      let i = 0;
-      while (i < nCount) {
-        const reg = placed[i].region;
-        let j = i;
-        while (j + 1 < nCount && placed[j + 1].region.id === reg.id) j++;
-        if (j > i) {
-          regionArcs.push({
-            id: `${reg.id}-${i}`,
-            label: reg.label,
-            color: reg.color,
-            d: arcPath(r, placed[i].angle - step * 0.22, placed[j].angle + step * 0.22),
-          });
-        }
-        i = j + 1;
-      }
-    }
+    return { isGroupView: false, nodes: placed, nodeMap, edges, badEdges: edges.filter((e) => e.bad).length };
+  }, [model, st, state, metrics, V]);
 
-    return {
-      isGroupView: false,
-      nodes: placed,
-      nodeMap,
-      edges,
-      regionArcs,
-      badEdges: edges.filter((e) => e.bad).length,
-      totalDirLinks,
-      avgRtt: rttN > 0 ? rttSum / rttN : null,
-    };
-  }, [model, st, state, metrics]);
-
-  // 聚焦节点 = 悬停优先, 其次是工具栏/右侧列表选中的 qAddr
-  const activeId = hoverNode || (!layout.isGroupView ? state.qAddr : '');
-  const activeNode = activeId ? layout.nodeMap[activeId] : null;
+  // 悬停优先, 其次是选中的节点
+  const activeId = hoverNode || (!layout.isGroupView && layout.nodeMap[focusAddr] ? focusAddr : '');
 
   // 聚焦节点时统计与各对端的直连延迟, 用于在每个对端旁展示实时 RTT 微标签
   const peerInfo = useMemo(() => {
     if (!activeId || layout.isGroupView) return null;
     const map = {};
-    let sum = 0; let cnt = 0; let badCnt = 0;
     layout.edges.forEach((e) => {
       if (e.a !== activeId && e.b !== activeId) return;
       const other = e.a === activeId ? e.b : e.a;
@@ -322,33 +212,9 @@ export default function TopoCanvas({
       const inDir = e.a === activeId ? e.ba : e.ab;
       const ms = (outDir && outDir.delay > 0) ? outDir.delay : ((inDir && inDir.delay > 0) ? inDir.delay : e.avgDelay);
       map[other] = { ms, bad: e.bad, loss: outDir ? outDir.loss : null };
-      if (ms != null && ms > 0) { sum += ms; cnt++; }
-      if (e.bad) badCnt++;
     });
-    return { map, links: Object.keys(map).length, avg: cnt ? sum / cnt : null, badCnt };
+    return map;
   }, [activeId, layout]);
-
-  // 画布配色, 与平台浅色主题一致
-  const T = {
-    bg: '#fbfbfc',
-    dot: 'rgba(20,24,31,0.09)',
-    guide: 'rgba(20,24,31,0.06)',
-    orbit: 'rgba(20,24,31,0.09)',
-    label: '#0f172a',
-    labelDim: '#cbd5e1',
-    sub: '#64748b',
-    nodeCore: '#ffffff',
-    centerBg: 'rgba(255,255,255,0.95)',
-    centerStroke: '#e6e8eb',
-    centerShadow: 'drop-shadow(0 6px 18px rgba(20,24,31,0.07))',
-    hudBg: 'rgba(255,255,255,0.92)',
-    hudBorder: '#e6e8eb',
-    hudShadow: '0 2px 8px rgba(15,23,42,0.05)',
-    hudText: '#0f172a',
-    hudSub: '#64748b',
-    chordBase: '#7d8795',
-    pillBg: 'rgba(255,255,255,0.96)',
-  };
 
   const onWheel = (e) => {
     if (!e.ctrlKey && !e.metaKey && Math.abs(e.deltaY) < 4) return;
@@ -406,11 +272,8 @@ export default function TopoCanvas({
     return list;
   }, [layout.nodes]);
 
-  // 概览态基础透明度: 链路越多越轻盈如丝, 有告警时健康链路退居幕后
-  const overviewOpacity = layout.badEdges > 0
-    ? 0.07
-    : (layout.edges.length > 100 ? 0.13 : 0.26);
-
+  const overviewOpacity = layout.edges.length > 100 ? 0.16 : 0.34;
+  const mouseBox = wrapRef.current ? [wrapRef.current.clientWidth, wrapRef.current.clientHeight] : [800, 600];
   return (
     <Box
       ref={wrapRef}
@@ -421,21 +284,14 @@ export default function TopoCanvas({
       onPointerLeave={() => { onPointerUp(); setHoverNode(''); setHoverEdge(null); }}
       sx={{
         position: 'relative', width: '100%', height: '100%', overflow: 'hidden',
-        borderRadius: isFs ? 0 : '12px',
-        background: T.bg,
-        border: `1px solid ${'#e6e8eb'}`,
-        cursor: dragging ? 'grabbing' : 'grab',
-        userSelect: 'none', touchAction: 'none',
+        cursor: dragging ? 'grabbing' : 'grab', userSelect: 'none', touchAction: narrow ? 'pan-y' : 'none',
+        backgroundImage: 'radial-gradient(rgba(20,24,31,.07) 1px, transparent 1px)', backgroundSize: '22px 22px',
         '@keyframes topoDash': { to: { strokeDashoffset: -24 } },
-        '@keyframes topoPulse': {
-          '0%, 100%': { transform: 'scale(1)', opacity: 0.75 },
-          '50%': { transform: 'scale(1.65)', opacity: 0 },
-        },
+        '@media (prefers-reduced-motion: reduce)': { '& path': { animation: 'none !important' } },
       }}
     >
-      {/* 主向量拓扑 SVG */}
       <svg
-        viewBox={`0 0 ${VB_W} ${VB_H}`}
+        viewBox={`0 0 ${V.W} ${V.H}`}
         preserveAspectRatio="xMidYMid meet"
         style={{
           width: '100%', height: '100%', display: 'block',
@@ -444,51 +300,18 @@ export default function TopoCanvas({
           transition: dragging ? 'none' : 'transform 160ms ease-out',
         }}
       >
-        <defs>
-          <pattern id="topo-dot-grid" width="24" height="24" patternUnits="userSpaceOnUse">
-            <circle cx="1.5" cy="1.5" r="1" fill={T.dot} />
-          </pattern>
-          <filter id="topo-glow-red" x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="3.5" result="blur" />
-            <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
-          </filter>
-          <filter id="topo-glow-soft" x="-40%" y="-40%" width="180%" height="180%">
-            <feGaussianBlur stdDeviation="2.5" result="blur" />
-            <feMerge><feMergeNode in="blur" /><feMergeNode in="SourceGraphic" /></feMerge>
-          </filter>
-        </defs>
-
-        {/* 背景微点阵 */}
-        <rect x={-VB_W} y={-VB_H} width={VB_W * 3} height={VB_H * 3} fill="url(#topo-dot-grid)" />
-
-        {/* 精密极坐标辅助环(极克制, 衬托几何秩序感) */}
-        <circle cx={CX} cy={CY} r={RING_R} fill="none" stroke={T.orbit} strokeWidth="1" />
-        <circle cx={CX} cy={CY} r={RING_R - 22} fill="none" stroke={T.guide} strokeWidth="1" strokeDasharray="2 6" />
-        <circle cx={CX} cy={CY} r={120} fill="none" stroke={T.guide} strokeWidth="0.75" strokeDasharray="2 8" />
-
-        {/* 区域聚类轨道微弧 */}
-        <g>
-          {layout.regionArcs.map((arc) => (
-            <path key={arc.id} d={arc.d} fill="none" stroke={arc.color} strokeWidth="3" strokeLinecap="round" opacity={activeId ? 0.16 : 0.42} />
-          ))}
-        </g>
-
         {/* 专线弦弧层 */}
         <g>
           {layout.edges.map((e) => {
             const isHoveredEdge = hoverEdge && hoverEdge.key === e.key;
             const isIncident = activeId && (e.a === activeId || e.b === activeId);
-            const dimmed = (activeId && !isIncident) || (hoverEdge && !isHoveredEdge);
-            const highlight = isHoveredEdge || isIncident || e.bad;
-            const color = highlight
-              ? latencyColor(e.avgDelay, e.bad, e.pending)
-              : (e.pending ? '#cbd5e1' : T.chordBase);
-            const width = isHoveredEdge ? 2.8 : (e.bad ? 2.3 : (isIncident ? 1.85 : 0.95));
-            const opacity = isHoveredEdge ? 1 : (e.bad ? 0.96 : (isIncident ? 0.88 : (dimmed ? 0.03 : overviewOpacity)));
+            const other = activeId && layout.nodeMap[e.a === activeId ? e.b : e.a];
+            const color = e.bad ? palette.red : isIncident ? other.region.color : isHoveredEdge ? palette.text2 : '#8b94a1';
+            const width = isHoveredEdge ? 2.4 : (isIncident || e.bad ? 1.7 : 1);
+            const opacity = isHoveredEdge || e.bad ? 1 : isIncident ? 0.9 : (activeId ? 0.1 : overviewOpacity);
 
             return (
               <g key={e.key}>
-                {/* 可见丝滑弦弧 */}
                 <path
                   d={e.d}
                   fill="none"
@@ -496,19 +319,12 @@ export default function TopoCanvas({
                   strokeWidth={width}
                   strokeOpacity={opacity}
                   strokeDasharray={e.bad ? '6 4' : undefined}
-                  filter={e.bad ? 'url(#topo-glow-red)' : (isHoveredEdge ? 'url(#topo-glow-soft)' : undefined)}
                   style={{
                     transition: 'stroke-opacity 180ms ease, stroke-width 180ms ease',
                     animation: e.bad ? 'topoDash 1.2s linear infinite' : undefined,
                     pointerEvents: 'none',
                   }}
                 />
-                {/* 聚焦态沿链路流动的微光脉冲点(只对聚焦节点的链路渲染, 轻量丝滑) */}
-                {isIncident && !e.pending && (
-                  <circle r={e.bad ? 2.8 : 2.1} fill={color} opacity={0.95} style={{ pointerEvents: 'none' }}>
-                    <animateMotion dur={e.bad ? '1.6s' : '2.6s'} repeatCount="indefinite" path={e.d} />
-                  </circle>
-                )}
                 {/* 加宽透明命中热区, 便于精准悬停和点击进入诊断 */}
                 <path
                   d={e.d}
@@ -526,113 +342,40 @@ export default function TopoCanvas({
           })}
         </g>
 
-        {/* 中心遥测徽标(既优雅收口圆心交汇, 又一眼给出全网/聚焦节点关键指标) */}
-        {layout.nodes.length > 0 && (
-        <g style={{ pointerEvents: 'none', filter: T.centerShadow }}>
-          <circle cx={CX} cy={CY} r={58} fill={T.centerBg} stroke={T.centerStroke} strokeWidth="1.2" />
-          <circle cx={CX} cy={CY} r={51} fill="none" stroke={layout.badEdges > 0 ? 'rgba(225,29,72,0.38)' : 'rgba(0,135,58,0.3)'} strokeWidth="1" strokeDasharray="3 4" />
-          {activeNode && peerInfo ? (
-            <>
-              <text x={CX} y={CY - 14} textAnchor="middle" fill={T.sub} fontSize="10" fontWeight="600" letterSpacing="0.06em">
-                {activeNode.region ? activeNode.region.label : '聚焦节点'}
-              </text>
-              <text x={CX} y={CY + 4} textAnchor="middle" fill={T.label} fontSize="12.5" fontWeight="700" fontFamily={mono}>
-                {activeNode.name.length > 13 ? `${activeNode.name.slice(0, 12)}…` : activeNode.name}
-              </text>
-              <text x={CX} y={CY + 22} textAnchor="middle" fill={peerInfo.badCnt > 0 ? '#d1293d' : '#00702f'} fontSize="11" fontWeight="700" fontFamily={mono}>
-                {peerInfo.badCnt > 0 ? `${peerInfo.badCnt} 条异常` : (peerInfo.avg ? `均 ${fmtDelay(peerInfo.avg)}` : `${peerInfo.links} 条直连`)}
-              </text>
-            </>
-          ) : (
-            <>
-              <text x={CX} y={CY - 13} textAnchor="middle" fill={T.label} fontSize="22" fontWeight="800" fontFamily={mono}>
-                {layout.nodes.length}
-              </text>
-              <text x={CX} y={CY + 5} textAnchor="middle" fill={T.sub} fontSize="10.5" fontWeight="600">
-                {layout.isGroupView ? '网络分组' : '全互联节点'}
-              </text>
-              <text x={CX} y={CY + 23} textAnchor="middle" fill={layout.badEdges > 0 ? '#fb7185' : '#00873a'} fontSize="10.5" fontWeight="700">
-                {layout.badEdges > 0
-                  ? `${layout.badEdges} 条异常`
-                  : (layout.avgRtt ? `全网均 ${fmtDelay(layout.avgRtt)}` : '全网正常')}
-              </text>
-            </>
-          )}
-        </g>
-        )}
-
-        {/* 精密节点与外向放射标签层(文字永远向外延展, 零重叠) */}
         <g>
           {layout.nodes.map((n) => {
             const isSelf = activeId === n.id;
-            const isPeer = !!(peerInfo && peerInfo.map[n.id]);
-            const dimmed = !!activeId && !isSelf && !isPeer;
-            const statusColor = n.bad ? '#d1293d' : (n.badLinkCnt > 0 ? '#fb7185' : n.region.color);
-            const rNode = n.isGroup ? 16 : (isSelf ? 12.5 : 9.5);
-
-            // 外向标签几何定位: 严格沿半径向外推开, 绝不进入连线内部
+            const peer = peerInfo && peerInfo[n.id];
+            const color = n.bad ? palette.red : n.region.color;
+            const rNode = n.isGroup ? 14 : (isSelf ? 10 : 6.5);
             const cos = Math.cos(n.angle);
             const sin = Math.sin(n.angle);
-            const isTopBottom = Math.abs(cos) < 0.16;
-            const lblDist = rNode + (isTopBottom ? 15 : 14);
-            const lx = n.x + lblDist * cos;
-            const ly = n.y + lblDist * sin + (isTopBottom ? (sin < 0 ? -2 : 8) : 4);
-            const anchor = isTopBottom ? 'middle' : (cos > 0 ? 'start' : 'end');
-            const peer = peerInfo && peerInfo.map[n.id];
-
+            // 标签沿半径向外放, 上下两端居中, 不压住连线
+            const mid = Math.abs(cos) < 0.2;
+            const dist = rNode + V.gap - 6;
+            const lx = n.x + dist * cos;
+            const line = V.sub + 4;
+            const ly = mid ? (sin < 0 ? n.y - rNode - 8 - line : n.y + rNode + V.font + 6) : n.y + dist * sin + (sin < -0.5 ? -4 : 2);
+            const anchor = mid ? 'middle' : (cos > 0 ? 'start' : 'end');
+            const city = n.isGroup ? '' : cityOf(n.name);
+            const note = n.bad ? '无法访问' : isSelf && !hoverNode ? '已选中' : peer ? `${fmtDelay(peer.ms)}${peer.bad ? ' · 异常' : ''}` : '';
             return (
-              <g
-                key={n.id}
-                data-topo-interactive="1"
-                style={{ cursor: 'pointer', opacity: dimmed ? 0.25 : (n.ctx ? 0.65 : 1), transition: 'opacity 180ms ease' }}
+              <g key={n.id} data-topo-interactive="1" role="button" tabIndex={0} aria-label={n.name}
+                style={{ cursor: 'pointer', outline: 'none', opacity: activeId && !isSelf && !peer ? 0.35 : (n.ctx ? 0.75 : 1), transition: 'opacity 180ms ease' }}
                 onMouseEnter={() => {
                   setHoverNode(n.id);
                   if (n.addr) asnLookup(n.addr).then(() => setAsnTick((t) => t + 1)).catch(() => {});
                 }}
                 onMouseLeave={() => setHoverNode((cur) => (cur === n.id ? '' : cur))}
-                onClick={() => handleNodeClick(n)}
-              >
-                {/* 故障/聚焦节点呼吸光环 */}
-                {(n.bad || isSelf) && (
-                  <circle
-                    cx={n.x} cy={n.y} r={rNode + 5}
-                    fill="none" stroke={n.bad ? '#d1293d' : statusColor} strokeWidth="1.5"
-                    style={{
-                      transformOrigin: `${n.x}px ${n.y}px`,
-                      animation: 'topoPulse 2.2s ease-out infinite',
-                    }}
-                  />
-                )}
-                {/* 外层柔和光晕 */}
-                <circle cx={n.x} cy={n.y} r={rNode + 4} fill={statusColor} opacity={isSelf ? 0.28 : 0.14} />
-                {/* 节点外环 + 深色/浅色核心 + 状态内点 */}
-                <circle cx={n.x} cy={n.y} r={rNode} fill={T.nodeCore} stroke={statusColor} strokeWidth={isSelf ? 2.8 : 2.2} />
-                <circle cx={n.x} cy={n.y} r={isSelf ? 4.5 : 3.4} fill={n.bad ? '#d1293d' : (n.badLinkCnt > 0 ? '#fbbf24' : '#00873a')} />
-
-                {/* 节点外向标签 */}
-                <text
-                  x={lx} y={ly}
-                  textAnchor={anchor}
-                  fill={isSelf ? statusColor : (dimmed ? T.labelDim : T.label)}
-                  fontSize={isSelf ? 12.5 : 11.5}
-                  fontWeight={isSelf || isPeer ? 700 : 600}
-                  letterSpacing="0.01em"
-                >
-                  {n.name}
-                </text>
-
-                {/* 聚焦态在每个对端名称下方/旁显示实时直连 RTT 微标签 */}
-                {peer && (peer.ms != null || peer.bad) && (
-                  <text
-                    x={lx}
-                    y={ly + (isTopBottom ? (sin < 0 ? -15 : 15) : 14)}
-                    textAnchor={anchor}
-                    fill={latencyColor(peer.ms, peer.bad, false)}
-                    fontSize="10.5"
-                    fontWeight="700"
-                    fontFamily={mono}
-                  >
-                    {peer.bad ? '告警 · ' : ''}{fmtDelay(peer.ms)}
+                onFocus={() => setHoverNode(n.id)} onBlur={() => setHoverNode('')}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); handleNodeClick(n); } }}
+                onClick={() => handleNodeClick(n)}>
+                <circle cx={n.x} cy={n.y} r={rNode + 9} fill="transparent" />
+                <circle cx={n.x} cy={n.y} r={rNode} fill="#fff" stroke={color} strokeWidth={isSelf ? 3.5 : 2.6} />
+                <text x={lx} y={ly} textAnchor={anchor} fill={palette.text} fontSize={V.font} fontWeight="650" fontFamily={mono}>{n.name}</text>
+                {(city || note) && (
+                  <text x={lx} y={ly + line} textAnchor={anchor} fill={n.bad || (peer && peer.bad) ? palette.red : palette.text3} fontSize={V.sub} style={{ fontVariantNumeric: 'tabular-nums' }}>
+                    {[city, note].filter(Boolean).join(' · ')}
                   </text>
                 )}
               </g>
@@ -641,118 +384,33 @@ export default function TopoCanvas({
         </g>
       </svg>
 
-      {/* 空筛选提示(例如勾选「只看异常」但当前全网健康) */}
       {layout.nodes.length === 0 && (
-        <Box sx={{
-          position: 'absolute', inset: 0, display: 'flex', flexDirection: 'column',
-          alignItems: 'center', justifyContent: 'center', pointerEvents: 'none', gap: 1,
-        }}>
-          <Box sx={{ width: 12, height: 12, borderRadius: '50%', bgcolor: '#00873a', boxShadow: '0 0 16px #10b981' }} />
-          <Typography sx={{ fontSize: 14, fontWeight: 600, color: T.hudText }}>
-            {state.badOnly ? '当前时间窗口内无异常节点或链路' : '当前筛选条件下没有匹配的节点'}
-          </Typography>
-        </Box>
+        <div className="pointer-events-none absolute inset-0 grid place-items-center text-[13px] text-secondary">
+          {state.badOnly ? '当前时间范围内没有异常节点或线路' : '没有匹配的节点'}
+        </div>
       )}
 
-      {/* 左上角轻量态势 HUD */}
-      <Box
-        data-topo-interactive="1"
-        sx={{
-          position: 'absolute', top: 12, left: 12, px: 1.5, py: 0.75, borderRadius: '10px',
-          bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(10px)',
-          display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap', maxWidth: 'calc(100% - 140px)',
-        }}
-      >
-        <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.75 }}>
-          <Box sx={{ width: 8, height: 8, borderRadius: '50%', bgcolor: layout.badEdges > 0 ? '#d1293d' : '#00873a', boxShadow: layout.badEdges > 0 ? 'none' : 'none' }} />
-          <Typography sx={{ fontSize: 12, fontWeight: 700, color: T.hudText }}>
-            {layout.badEdges > 0 ? `${layout.badEdges} 条异常专线` : '全网骨干正常'}
-          </Typography>
-        </Box>
-        <Typography sx={{ fontSize: 11.5, color: T.hudSub, fontFamily: mono, display: { xs: 'none', sm: 'inline' } }}>
-          {layout.nodes.length} 节点 · {layout.edges.length} 双向 ({layout.totalDirLinks} 单向)
-        </Typography>
-        <Typography sx={{ fontSize: 11, color: T.hudSub, fontFamily: mono, display: { xs: 'inline', sm: 'none' } }}>
-          {layout.nodes.length} 节点
-        </Typography>
-        {activeNode && !layout.isGroupView && (
-          <Typography
-            component="button"
-            onClick={() => onSelectNode && onSelectNode(activeNode.addr)}
-            sx={{
-              border: 'none', bgcolor: '#e7f5ec', color: '#00702f',
-              fontSize: 11, fontWeight: 700, px: 1, py: '2px', borderRadius: '6px', cursor: 'pointer',
-            }}
-          >
-            已聚焦: {activeNode.name} ×
-          </Typography>
-        )}
-      </Box>
+      {activeRegions.length > 0 && (
+        <div className="pointer-events-none absolute bottom-4 left-4 flex max-w-[calc(100%-220px)] flex-wrap gap-x-4 gap-y-1 rounded-[9px] border border-border bg-card px-3 py-2 text-xs shadow-card max-[900px]:bottom-2 max-[900px]:left-2">
+          {activeRegions.map((r) => <span key={r.id} className="inline-flex items-center gap-1.5"><span className="size-[7px] rounded-full" style={{ background: r.color }} />{r.label}</span>)}
+        </div>
+      )}
 
-      {/* 右上角画布微控制条: 缩放 / 重置 / 深浅切换 / 全屏 */}
-      <Box
-        data-topo-interactive="1"
-        sx={{
-          position: 'absolute', top: 12, right: 12, p: '3px', borderRadius: '10px',
-          bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(10px)',
-          display: 'flex', alignItems: 'center', gap: '2px',
-        }}
-      >
-        {[
-          ['放大', <AddIcon sx={{ fontSize: 16 }} />, () => setZoom((z) => Math.min(2.8, Number((z * 1.18).toFixed(2))))],
-          ['缩小', <RemoveIcon sx={{ fontSize: 16 }} />, () => setZoom((z) => Math.max(0.65, Number((z * 0.85).toFixed(2))))],
-          ['重置视图', <RestartAltIcon sx={{ fontSize: 16 }} />, resetView],
-          [isFs ? '退出全屏' : '全屏查看', isFs ? <FullscreenExitIcon sx={{ fontSize: 16 }} /> : <FullscreenIcon sx={{ fontSize: 16 }} />, toggleFs],
-        ].map(([tip, icon, fn]) => (
-          <Tooltip key={tip} title={tip} arrow>
-            <IconButton size="small" onClick={fn} aria-label={tip}
-              sx={{ color: T.hudSub, p: '5px', '&:hover': { color: T.hudText, bgcolor: 'rgba(15,23,42,0.06)' } }}>
-              {icon}
-            </IconButton>
-          </Tooltip>
-        ))}
-      </Box>
-
-      {/* 底部极简图例: 区域色标 + 延迟色阶 */}
-      <Box
-        data-topo-interactive="1"
-        sx={{
-          position: 'absolute', bottom: 10, left: 12, right: 12,
-          display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 1, flexWrap: 'wrap',
-          pointerEvents: 'none',
-        }}
-      >
-        <Box sx={{
-          display: 'inline-flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap',
-          px: 1.25, py: 0.5, borderRadius: '8px', bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(8px)',
-        }}>
-          {activeRegions.map((reg) => (
-            <Box key={reg.id} sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
-              <Box sx={{ width: 7, height: 7, borderRadius: '50%', bgcolor: reg.color }} />
-              <Typography sx={{ fontSize: 11, color: T.hudSub, fontWeight: 600 }}>{reg.label}</Typography>
-            </Box>
-          ))}
-        </Box>
-        <Box sx={{
-          display: { xs: 'none', sm: 'inline-flex' }, alignItems: 'center', gap: 1.25,
-          px: 1.25, py: 0.5, borderRadius: '8px', bgcolor: T.hudBg, border: `1px solid ${T.hudBorder}`, boxShadow: T.hudShadow, backdropFilter: 'blur(8px)',
-        }}>
-          {[['<30ms', '#00873a'], ['30-80ms', '#0b84c6'], ['80-150ms', '#5b5bd6'], ['≥150ms', '#d9822b'], ['告警', '#d1293d']].map(([lbl, c]) => (
-            <Box key={lbl} sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5 }}>
-              <Box sx={{ width: 10, height: 2, borderRadius: 1, bgcolor: c }} />
-              <Typography sx={{ fontSize: 10.5, color: T.hudSub, fontFamily: mono }}>{lbl}</Typography>
-            </Box>
-          ))}
-        </Box>
-      </Box>
+      <div data-topo-interactive="1" className="absolute bottom-4 right-4 flex items-center gap-1 rounded-[9px] border border-border bg-card p-1 shadow-card max-[900px]:bottom-2 max-[900px]:right-2">
+        {controls}
+        <Button variant="ghost" size="icon" className="size-7" aria-label="放大" title="放大" onClick={() => setZoom((z) => Math.min(2.8, z * 1.18))}><Plus /></Button>
+        <Button variant="ghost" size="icon" className="size-7" aria-label="缩小" title="缩小" onClick={() => setZoom((z) => Math.max(0.65, z * 0.85))}><Minus /></Button>
+        <Button variant="ghost" size="icon" className="size-7" aria-label="重置视图" title="重置视图" onClick={resetView}><RotateCcw /></Button>
+        <Button variant="ghost" size="icon" className="size-7" aria-label={isFs ? '退出全屏' : '全屏'} title={isFs ? '退出全屏' : '全屏'} onClick={onToggleFs}>{isFs ? <Minimize2 /> : <Maximize2 />}</Button>
+      </div>
 
       {/* 悬浮提示卡(节点 / 双向链路) */}
       {(hoverEdge || (hoverNode && layout.nodeMap[hoverNode])) && (
         <Box
           sx={{
             position: 'absolute',
-            left: Math.min(Math.max(mousePos.x + 14, 12), (wrapRef.current ? wrapRef.current.clientWidth - 250 : 600)),
-            top: Math.min(Math.max(mousePos.y + 14, 52), (wrapRef.current ? wrapRef.current.clientHeight - 130 : 400)),
+            left: Math.min(Math.max(mousePos.x + 14, 12), mouseBox[0] - 250),
+            top: Math.min(Math.max(mousePos.y + 14, 52), mouseBox[1] - 130),
             pointerEvents: 'none', zIndex: 20, minWidth: 200, maxWidth: 260,
             px: 1.5, py: 1.1, borderRadius: '10px',
             bgcolor: '#fff', color: '#14181f',

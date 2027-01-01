@@ -1,27 +1,30 @@
-import { delayLevel, fmtMs } from './api';
+import { delayLevel } from './api';
 
-// 矩阵两种可切换的观察口径：
-//   abs   —— 绝对时延热力图(ms)：按链路真实延迟/丢包着色，看“量级有多大”
-//   drift —— 基线漂移雷达(Δms)：按相对各自基线的漂移着色，看“比平时差了多少”，
-//            即便长途链路绝对值天然很高，只要偏离自身基线就会立刻点亮，一眼定位劣化。
+// 矩阵四种可切换的指标。颜色分两层: 正常格按数值大小用深浅不同的绿, 只有偏离自身基线或丢包才变黄/红,
+// 所以长途链路延迟高只会更绿, 不会被误看成故障。
 export const METRIC_ABS = 'abs';
+export const METRIC_LOSS = 'loss';
+export const METRIC_JITTER = 'jitter';
 export const METRIC_DRIFT = 'drift';
 
-// 柔和的 NOC 热力色阶（浅底深字），0=健康 → 4=严重
-const HEAT = [
-  { bg: '#eaf6ef', fg: '#1d5c3a' },
-  { bg: '#d5ecde', fg: '#1d5c3a' },
-  { bg: '#fdf0cf', fg: '#8a4b08' },
-  { bg: '#fed7aa', fg: '#9a3412' },
-  { bg: '#f9cdd2', fg: '#a11427' },
-];
+export const GREENS = ['#eaf6ef', '#d5ecde', '#bbdfca', '#9dd0b2'];
+export const WARN_BG = '#fef4e0';
+export const BAD_BG = '#fdecee';
+const STEPS = { [METRIC_ABS]: [15, 50, 100], [METRIC_JITTER]: [1, 5, 10] };
 
-// 配色统一遵循“相对各自基线的波动”规则（与旧版 delayLevel 完全一致）:
-// 默认(持平/低于基线)恒为绿色, 只有相对基线升高≥10%/20%/30% 或丢包≥5%/20%/50% 才依次变黄/橙/红。
-// 两种口径(绝对 ms / 基线漂移 Δms)仅切换“格内显示的数字”, 颜色判定始终一致, 避免长途高延迟链路天生发红的误导。
-export function cellHeat(cell) {
-  const lvl = delayLevel(cell.avgdelay, cell.loss, cell.baseline);
-  return HEAT[lvl] || HEAT[0];
+/** 异常格的成因: 丢包优先于延迟; 都没有返回空串 */
+export function cellFault(cell) {
+  if ((Number(cell.loss) || 0) >= 5) return 'loss';
+  return delayLevel(cell.avgdelay, 0, cell.baseline) >= 2 ? 'delay' : '';
+}
+
+export function cellHeat(cell, metric) {
+  const fault = cellFault(cell);
+  if (fault === 'loss') return { bg: BAD_BG, fg: '#d1293d' };
+  if (fault === 'delay') return { bg: WARN_BG, fg: '#b45309' };
+  const steps = STEPS[metric];
+  const v = Number(metric === METRIC_JITTER ? cell.jitter : cell.avgdelay) || 0;
+  return { bg: GREENS[steps ? steps.filter((x) => v >= x).length : 0], fg: '#14181f' };
 }
 
 // 紧凑延迟数字：>=10 取整，<10 保留 1 位
@@ -32,37 +35,21 @@ function shortMs(v) {
   return n.toFixed(1);
 }
 
-// 返回某格在指定口径下要显示的主数字 + 副标（丢包）
 export function cellText(cell, metric) {
   const loss = Number(cell.loss) || 0;
-  const sub = loss > 0 ? (loss >= 99.5 ? '丢' : lossShort(loss)) : '';
+  if (metric === METRIC_LOSS) return loss > 0 ? lossShort(loss) : '0';
+  if (loss >= 99.5) return '✕';
+  if (metric === METRIC_JITTER) return shortMs(cell.jitter);
   if (metric === METRIC_DRIFT) {
     const base = Number(cell.baseline) || 0;
-    if (base <= 0) return { main: '·', sub, muted: true };
+    if (base <= 0) return '·';
     const delta = Math.round((Number(cell.avgdelay) || 0) - base);
-    const main = delta > 0 ? '+' + delta : String(delta);
-    return { main, sub };
+    return delta > 0 ? `+${delta}` : String(delta);
   }
-  return { main: shortMs(cell.avgdelay), sub };
+  return shortMs(cell.avgdelay);
 }
 
 function lossShort(loss) {
   if (loss >= 10) return Math.round(loss) + '%';
   return loss.toFixed(1) + '%';
-}
-
-// 升序数组的分位数（线性插值）
-export function pctl(sorted, p) {
-  if (!sorted.length) return null;
-  if (sorted.length === 1) return sorted[0];
-  const idx = (sorted.length - 1) * p;
-  const lo = Math.floor(idx);
-  const hi = Math.ceil(idx);
-  if (lo === hi) return sorted[lo];
-  return sorted[lo] + (sorted[hi] - sorted[lo]) * (idx - lo);
-}
-
-export function fmtPctl(v) {
-  if (v == null) return '-';
-  return fmtMs(v) + ' ms';
 }

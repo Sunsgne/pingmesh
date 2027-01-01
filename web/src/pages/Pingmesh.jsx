@@ -1,43 +1,45 @@
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react';
-import { Box, Button, Checkbox, GlobalStyles, Switch, TextField, ThemeProvider, ToggleButton, ToggleButtonGroup, Typography } from '@mui/material';
-import { Badge, EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel } from '../components/ui';
+import { GlobalStyles, Popover, ThemeProvider, styled, useMediaQuery } from '@mui/material';
+import { ListFilter, Search } from 'lucide-react';
+import { EmptyState, Spinner } from '../components/ui';
 import PingChartDialog from '../components/PingChartDialog';
-import { useToast } from '../components/Feedback';
+import { Button } from '../components/shadcn/button';
+import { Dot, Segmented, Tag } from '../components/shadcn/primitives';
+import { DEFAULT_PRESETS, TopbarTime } from '../components/TimeFilter';
 import { useApp } from '../boot';
 import LinkPanel from './pingmesh/LinkPanel';
-import { delayLevel, delayRisePct, dlocal, fmtMs, fromInputTime, getJSON, meshQueryString, nodeName, proxyMeshUrl, runPool, sourceNodes } from '../api';
+import { delayLevel, delayRisePct, fmtMs, getJSON, meshQueryString, nodeName, proxyMeshUrl, runPool, sourceNodes } from '../api';
 import { diagnoseMatrixCells } from '../matrixDiagnose';
-import { METRIC_ABS, METRIC_DRIFT, cellHeat, cellText, pctl, fmtPctl } from '../meshCell';
+import { BAD_BG, GREENS, METRIC_ABS, METRIC_DRIFT, METRIC_JITTER, METRIC_LOSS, WARN_BG, cellFault, cellHeat, cellText } from '../meshCell';
+import { useOpenEvents } from '../lib/faults';
+import { REGIONS, regionOf, sortByRegion } from '../lib/regions';
 import { mono, palette, shadowLg } from '../theme';
+import { cn } from '../lib/utils';
 
-const MOBILE = '@media (max-width:900px)';
-const WINDOWS = [
-  { v: '15', label: '15分钟' }, { v: '60', label: '1小时' }, { v: '360', label: '6小时' },
-  { v: '1440', label: '1天' }, { v: '10080', label: '7天' }, { v: 'custom', label: '自定义' },
-];
+const PRESETS = [...DEFAULT_PRESETS, { v: 10080, label: '7天' }];
 const ZOOMS = [
   { v: 'std', label: '标准', title: '较大格子，显示节点 IP' },
   { v: 'compact', label: '紧凑', title: '较小格子，隐藏 IP' },
-  { v: 'heat', label: '一屏', title: '格子最小，尽量一屏看完' },
+  { v: 'heat', label: '一屏', title: '按屏幕大小缩放，一屏看完' },
 ];
 const METRICS = [
-  { v: METRIC_ABS, label: '延迟 (ms)', title: '按链路真实延迟 / 丢包着色，看量级有多大' },
-  { v: METRIC_DRIFT, label: '较基线 (Δms)', title: '按相对各自基线的漂移着色，偏离自身常态即点亮，一眼定位劣化' },
+  { v: METRIC_ABS, label: '延迟', title: '平均延迟' },
+  { v: METRIC_LOSS, label: '丢包', title: '平均丢包率' },
+  { v: METRIC_JITTER, label: '抖动', title: '平均抖动' },
+  { v: METRIC_DRIFT, label: '较基线', title: '与各链路自身基线相差多少毫秒' },
 ];
-// 配色统一按“相对基线波动”判定：默认绿色，仅在相对基线升高或丢包时变色
-const LEGEND = [
-  ['#eaf6ef', '正常(持平基线)'],
-  ['#fdf0cf', '升高≥10% / 丢包≥5%'],
-  ['#fed7aa', '升高≥20% / 丢包≥20%'],
-  ['#f9cdd2', '升高≥30% / 丢包≥50%'],
-  ['#f4f6fa', '无数据'],
-];
-const SELF_LEGEND = { background: '#f1f3f5', border: `1px solid ${palette.border}` };
+const LEGENDS = {
+  [METRIC_ABS]: ['< 15 ms', '15–50', '50–100', '> 100'],
+  [METRIC_JITTER]: ['< 1 ms', '1–5', '5–10', '> 10'],
+  [METRIC_LOSS]: ['丢包低于 5%'],
+  [METRIC_DRIFT]: ['接近基线'],
+};
+const UNIT_HINT = { [METRIC_ABS]: '单位毫秒', [METRIC_JITTER]: '单位毫秒', [METRIC_DRIFT]: '单位毫秒', [METRIC_LOSS]: '单位百分比' };
 
 function readMetric() {
   try {
     const m = localStorage.getItem('mesh-metric');
-    return m === METRIC_DRIFT ? METRIC_DRIFT : METRIC_ABS;
+    return METRICS.some((x) => x.v === m) ? m : METRIC_ABS;
   } catch (e) { return METRIC_ABS; }
 }
 
@@ -46,12 +48,18 @@ function readZoom() {
   try { z = localStorage.getItem('mesh-density') || 'heat'; } catch (e) { /* 隐私模式 */ }
   return z === 'heat' || z === 'compact' || z === 'std' ? z : 'heat';
 }
+// 从「报警记录」带 ?start=&end= 进来时回放对应时段
+function readReplay() {
+  const sp = new URLSearchParams(window.location.search);
+  const [start, end] = [sp.get('start'), sp.get('end')];
+  return start && end ? { start: start.substring(0, 16), end: end.substring(0, 16) } : null;
+}
 function readMeshOnly() {
   try { return localStorage.getItem('mesh-only') === '1'; } catch (e) { return false; }
 }
 
 function buildTopo(cfg, meshOnly) {
-  const sources = sourceNodes(cfg);
+  const sources = sortByRegion(sourceNodes(cfg), (n) => n.Name || n.Addr);
   const meshAddrs = {};
   sources.forEach((s) => { meshAddrs[s.Addr] = true; });
   const targetSet = {};
@@ -84,52 +92,19 @@ function buildTopo(cfg, meshOnly) {
 
 const PANEL_MIN_WIDTH = 1200; // 再窄就放不下侧边详情, 直接打开曲线弹窗
 
-function computeFit(wrap, n, zoomPref, panelOpen) {
-  // 宽高独立适配: 横向尽量铺满消掉留白, 纵向按可视高度收缩一屏看完。
-  const phone = wrap.clientWidth < 600;
-  // 侧边详情打开后宽度不够放下所选密度时, 临时用最密的色块档, 避免矩阵出现横向滚动
-  const needW = (zoomPref === 'std' ? 128 + 60 * n : 100 + 47 * n) + 8;
-  const zoom = panelOpen && zoomPref !== 'heat' && wrap.clientWidth < needW ? 'heat' : zoomPref;
-  const rowW = phone ? (zoom === 'std' ? 88 : 72) : (zoom === 'std' ? 128 : (zoom === 'compact' ? 100 : 96));
-  const gap = zoom === 'heat' ? 2 : (zoom === 'compact' ? 3 : 4);
-  const availW = Math.max(200, wrap.clientWidth - rowW - 8);
-  const rect = wrap.getBoundingClientRect();
-  const bottomPad = (document.fullscreenElement || document.webkitFullscreenElement) ? 48 : 64;
-  const availH = Math.max(200, Math.floor(window.innerHeight - rect.top - bottomPad));
-  let minW; let maxW; let minH; let maxH;
-  if (zoom === 'heat') {
-    minW = 28; maxW = 96; minH = 26; maxH = 88;
-  } else if (zoom === 'compact') {
-    minW = 44; maxW = 110; minH = 40; maxH = 100;
-  } else {
-    minW = 56; maxW = 140; minH = 52; maxH = 128;
-  }
-  const rawW = Math.floor((availW - gap * (n + 1)) / n);
-  const cellW = Math.max(minW, Math.min(maxW, rawW > 0 ? rawW : minW));
-  // 列头高度随格宽浮动 (色块竖排节点名)
-  const headH = zoom === 'heat'
-    ? 98
-    : (zoom === 'compact' ? 34 : 42);
-  const rawH = Math.floor((availH - headH - gap * (n + 1)) / n);
-  const cellH = Math.max(minH, Math.min(maxH, rawH > 0 ? rawH : minH));
-  // 兼容旧逻辑: cell 取较小边, 供 CellBody 判断字号/单行
+function computeFit(wrap, cols, rows, zoom, compact) {
+  const gap = zoom === 'std' ? 4 : zoom === 'compact' ? 3 : 2;
+  const rowW = compact ? 92 : (zoom === 'std' ? 128 : 108);
+  const headH = zoom === 'heat' ? 100 : (zoom === 'compact' ? 34 : 42);
+  const [minW, maxW, minH, maxH] = zoom === 'heat' ? [24, 96, 22, 64] : zoom === 'compact' ? [44, 110, 36, 90] : [56, 140, 48, 120];
+  const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+  const cellW = clamp(Math.floor((wrap.clientWidth - 16 - rowW - gap * (cols + 1)) / cols), compact ? Math.max(minW, 32) : minW, maxW);
+  // 窄屏随页面滚动, 没有固定高度可分配
+  const cellH = compact ? Math.max(minH, 32) : clamp(Math.floor((wrap.clientHeight - 16 - headH - gap * (rows + 1)) / rows), minH, maxH);
   const cell = Math.min(cellW, cellH);
-  let font;
-  if (zoom === 'heat') font = cell >= 36 ? 11.5 : (cell >= 30 ? 11 : 10);
-  else if (zoom === 'compact') font = cell >= 64 ? 12 : 10.5;
-  else font = cell >= 96 ? 13 : (cell >= 72 ? 12 : 11);
-  const radius = zoom === 'heat' ? '4px' : (zoom === 'compact' ? '5px' : '7px');
-  const tableW = rowW + cellW * n + gap * (n + 1);
-  const center = tableW <= wrap.clientWidth - 4;
-  return { cell, cellW, cellH, rowW, gap, font, radius, n, zoom, headH, center };
-}
-
-function CellBody({ c, cellPx, metric }) {
-  if (c.loss >= 99.5 && metric === METRIC_ABS) return <span className="v-d">✕</span>;
-  const { main, sub } = cellText(c, metric);
-  if (!sub) return <span className="v-d">{main}</span>;
-  if (cellPx < 40) return <><span className="v-d">{main}</span><span className="v-l">/{sub}</span></>;
-  return <><span className="v-d">{main}</span><span className="v-l">{sub}</span></>;
+  const font = cell >= 72 ? 13 : cell >= 30 ? 11.5 : cell >= 26 ? 10.5 : 10;
+  const radius = zoom === 'heat' ? 4 : zoom === 'compact' ? 5 : 7;
+  return { cellW, cellH, rowW, gap, font, radius, headH, zoom };
 }
 
 function cellTip(srcName, dstName, c) {
@@ -147,20 +122,17 @@ function cellTip(srcName, dstName, c) {
 
 const fsStyles = (
   <GlobalStyles styles={{
-    'main:fullscreen': { background: palette.bg, overflowY: 'auto', padding: '28px 36px' },
+    'main:fullscreen': { background: palette.bg, overflowY: 'auto', height: '100vh !important' },
   }} />
 );
 
 const noHover = { transform: 'none', boxShadow: 'none', filter: 'none' };
 const meshSx = {
   '--mesh-cell-w': '96px', '--mesh-cell-h': '96px', '--mesh-row': '132px', '--mesh-gap': '4px', '--mesh-font': '12.5px', '--mesh-radius': '7px', '--mesh-head': '42px',
-  overflowX: 'auto', overflowY: 'visible', WebkitOverflowScrolling: 'touch', p: '2px 2px 8px', m: 0,
+  overflow: 'auto', WebkitOverflowScrolling: 'touch',
   '&::-webkit-scrollbar': { height: 8 },
   '&::-webkit-scrollbar-thumb': { background: '#cbd5e1', borderRadius: 999 },
-  // 宽屏放得下时水平居中; 需滚动时由 .mesh-fit-left 贴左, 避免 sticky 行头被裁
-  '&.mesh-fit-center': { textAlign: 'center' },
-  '& .mesh-table': { borderCollapse: 'separate', borderSpacing: 'var(--mesh-gap)', tableLayout: 'fixed', width: 'max-content', textAlign: 'left' },
-  '&.mesh-fit-center .mesh-table': { display: 'inline-table' },
+  '& .mesh-table': { borderCollapse: 'separate', borderSpacing: 'var(--mesh-gap)', tableLayout: 'fixed', width: 'max-content', textAlign: 'left', m: '0 auto' },
   // 表头内边距计入列宽, 否则每列比数据格宽 8px, 多节点时整表溢出右侧
   '& .mesh-table th': { fontSize: 11.5, color: palette.text2, fontWeight: 600, p: '4px', whiteSpace: 'nowrap', boxSizing: 'border-box' },
   '& .mesh-table th.col-h': {
@@ -185,8 +157,6 @@ const meshSx = {
     display: 'flex', flexDirection: 'column', alignItems: 'center', justifyContent: 'center',
     gap: '1px', lineHeight: 1.1, p: '2px 1px',
   },
-  '& .mesh-cell .v-d': { fontWeight: 500, letterSpacing: '-.02em' },
-  '& .mesh-cell .v-l': { fontWeight: 600, opacity: 0.82, fontSize: '.74em' },
   '& .mesh-cell:hover': { transform: 'scale(1.08)', boxShadow: shadowLg, zIndex: 5, filter: 'brightness(.97)' },
   '& .mesh-cell.na': { background: '#f4f6fa', color: palette.text3, cursor: 'default', fontWeight: 500, boxShadow: 'none' },
   '& .mesh-cell.na:hover': noHover,
@@ -195,30 +165,26 @@ const meshSx = {
     cursor: 'default', color: 'transparent', fontSize: 0, boxShadow: 'none',
   },
   '& .mesh-cell.self:hover': noHover,
-  // 异常格(延迟升高≥30% / 丢包率≥50%, 与故障定位同源)红框标注, 专业 NOC 风格一眼锁定
-  '& .mesh-cell.anom': { outline: `2px solid ${palette.red}`, outlineOffset: '-2px' },
-  '& .mesh-cell.anom .v-d': { fontWeight: 700 },
-  '& .mesh-cell.sel': { outline: `2px solid ${palette.text}`, outlineOffset: '1px', zIndex: 4 },
+  '& .mesh-cell.anom': { fontWeight: 700 },
+  '& .mesh-cell.sel': { outline: `2px solid ${palette.text}`, outlineOffset: '0px', zIndex: 4 },
+  '& .mesh-cell.sel.anom': { outlineColor: palette.red },
   // 矩阵故障点聚焦高亮
   '& .mesh-cell.dim': { opacity: 0.2, filter: 'grayscale(0.4)' },
   '& .mesh-cell.hl': { boxShadow: '0 0 0 2px #fff, 0 0 0 4px #ef4444', zIndex: 4 },
   '& .mesh-cell.hl-axis': { boxShadow: 'inset 0 0 0 2px rgba(239,68,68,.45)' },
   '& .mesh-table th.hl-head': { background: '#fef2f2 !important', borderRadius: '6px' },
   '& .mesh-table th.hl-head .col-name, & .mesh-table th.hl-head .src-name': { color: '#b91c1c' },
-  '&.mesh-zoom-compact': { '--mesh-gap': '3px', '--mesh-font': '11px', '--mesh-radius': '5px', '--mesh-row': '108px' },
   '&.mesh-zoom-compact .mesh-table th.col-h .col-ip, &.mesh-zoom-compact .mesh-table th.row-h .src-ip': { display: 'none' },
   '&.mesh-zoom-compact .mesh-table th.col-h .col-name': { fontSize: 10.5 },
   '&.mesh-zoom-compact .mesh-table th.row-h .src-name': { fontSize: 11 },
-  '&.mesh-zoom-heat': { '--mesh-gap': '2px', '--mesh-font': '9.5px', '--mesh-radius': '4px', '--mesh-row': '104px' },
   '&.mesh-zoom-heat .mesh-table th.col-h': { height: 'var(--mesh-head)', verticalAlign: 'bottom', pb: '6px' },
   '&.mesh-zoom-heat .mesh-table th.col-h .col-name': {
-    writingMode: 'vertical-rl', transform: 'rotate(180deg)', maxHeight: 'calc(var(--mesh-head) - 8px)', m: '0 auto', fontSize: 10, fontWeight: 600,
+    writingMode: 'vertical-rl', transform: 'rotate(180deg)', maxHeight: 'calc(var(--mesh-head) - 8px)', m: '0 auto', fontSize: 11, fontWeight: 500,
     letterSpacing: '.02em', whiteSpace: 'nowrap',
   },
   '&.mesh-zoom-heat .mesh-table th.col-h .col-ip, &.mesh-zoom-heat .mesh-table th.row-h .src-ip': { display: 'none' },
   '&.mesh-zoom-heat .mesh-table th.row-h .src-name': { fontSize: 11 },
   '&.mesh-zoom-heat .mesh-cell': { cursor: 'pointer', gap: 0 },
-  '&.mesh-zoom-heat .mesh-cell .v-l': { fontSize: '.72em' },
   '&.mesh-zoom-heat .mesh-cell:hover': { transform: 'scale(1.28)' },
   '&.mesh-zoom-heat .mesh-cell.na:hover, &.mesh-zoom-heat .mesh-cell.self:hover': noHover,
   '&.mesh-zoom-heat .mesh-cell.self': { fontSize: 0 },
@@ -231,32 +197,18 @@ const meshSx = {
   // 手机: 行头只留节点名(放在最后, 覆盖前面各档位的规则)
   '@media (max-width:600px)': {
     '& .mesh-table th.row-h': { pr: '6px' },
-    '& .mesh-table th.row-h .src-name': { fontSize: 11 },
+    '& .mesh-table th.row-h .src-name': { fontSize: 10.5 },
     '& .mesh-table th.row-h .src-ip': { display: 'none' },
   },
 };
 
-const switchSx = {
-  width: 38, height: 22, p: 0, overflow: 'visible',
-  '& .MuiSwitch-switchBase': {
-    p: '2px', color: '#fff',
-    '&.Mui-checked': { transform: 'translateX(16px)', color: '#fff', '& + .MuiSwitch-track': { bgcolor: palette.primary, opacity: 1 } },
-    '&:hover': { bgcolor: 'transparent' },
-  },
-  '& .MuiSwitch-thumb': { width: 18, height: 18, boxShadow: '0 1px 3px rgba(0,0,0,.25)' },
-  '& .MuiSwitch-track': { borderRadius: 999, bgcolor: '#cbd5e1', opacity: 1 },
-};
-const btnSx = { py: '5px', lineHeight: 1.25, minWidth: 0 };
-const segSx = { '& .MuiToggleButton-root': { py: '6px', lineHeight: 1.25 }, [MOBILE]: { maxWidth: '100%', overflowX: 'auto', flexWrap: 'nowrap' } };
-const inputSx = { width: 185, '& .MuiOutlinedInput-input': { p: '6px 8px', fontSize: 13.5 } };
-
 export default function Pingmesh({ config, isAdmin }) {
-  const toast = useToast();
   const [cfg, setCfg] = useState(config);
-  const [seg, setSeg] = useState('15');
+  const compact = useMediaQuery('(max-width:900px)');
   const [mins, setMins] = useState(15);
-  const [custom, setCustom] = useState(null);
-  const [cr, setCr] = useState({ start: '', end: '' });
+  const [custom, setCustom] = useState(readReplay);
+  const [region, setRegion] = useState('');
+  const [pop, setPop] = useState(null); // { el, kind: 'fault' | 'more' }
   const [zoom, setZoom] = useState(readZoom);
   const [meshOnly, setMeshOnly] = useState(readMeshOnly);
   const [meshData, setMeshData] = useState({});
@@ -364,25 +316,12 @@ export default function Pingmesh({ config, isAdmin }) {
   const loadRef = useRef(load);
   loadRef.current = load;
 
-  // 支持从「报警记录」带 ?start=...&end=... 跳转到对应历史故障矩阵回溯
   useEffect(() => {
-    const sp = new URLSearchParams(window.location.search);
-    const qsStart = sp.get('start');
-    const qsEnd = sp.get('end');
-    const qsFocus = sp.get('node');
-    if (qsFocus) setNodeFilter(qsFocus);
-    if (qsStart && qsEnd) {
-      const s = qsStart.substring(0, 16);
-      const e = qsEnd.substring(0, 16);
-      setSeg('custom');
-      setCr({ start: s.replace(' ', 'T'), end: e.replace(' ', 'T') });
-      setCustom({ start: s, end: e });
-      load({ mins: 15, custom: { start: s, end: e } });
-    } else {
-      load();
-    }
+    const focus = new URLSearchParams(window.location.search).get('node');
+    if (focus) setNodeFilter(focus);
+    load({ mins: 15, custom });
     return () => { if (loadCtrl.current) loadCtrl.current.abort(); };
-  }, [load]);
+  }, [load]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const fetchAlertDiag = useCallback(() => {
     setAlertDiagLoading(true);
@@ -413,6 +352,8 @@ export default function Pingmesh({ config, isAdmin }) {
 
   useEffect(() => {
     const onResize = () => setResizeTick((t) => t + 1);
+    const ro = new ResizeObserver(onResize);
+    if (wrapRef.current) ro.observe(wrapRef.current);
     let fsTimer = null;
     const onFs = () => {
       setIsFs(!!(document.fullscreenElement || document.webkitFullscreenElement));
@@ -423,6 +364,7 @@ export default function Pingmesh({ config, isAdmin }) {
     document.addEventListener('fullscreenchange', onFs);
     document.addEventListener('webkitfullscreenchange', onFs);
     return () => {
+      ro.disconnect();
       clearTimeout(fsTimer);
       window.removeEventListener('resize', onResize);
       document.removeEventListener('fullscreenchange', onFs);
@@ -433,41 +375,19 @@ export default function Pingmesh({ config, isAdmin }) {
   useLayoutEffect(() => {
     const wrap = wrapRef.current;
     if (!wrap || !targets.length) return;
-    const f = computeFit(wrap, targets.length, zoom, !!sel);
-    setFit((old) => (old && old.cell === f.cell && old.cellW === f.cellW && old.cellH === f.cellH
-      && old.font === f.font && old.zoom === f.zoom && old.n === f.n && old.rowW === f.rowW
-      && old.headH === f.headH && old.center === f.center ? old : f));
+    const f = computeFit(wrap, targets.length, Math.max(1, sources.length), zoom, compact);
+    setFit((old) => (old && Object.keys(f).every((k) => old[k] === f[k]) ? old : f));
   });
 
-  const onSeg = (_, v) => {
-    if (v == null) return;
-    setSeg(v);
-    if (v === 'custom') {
-      if (!cr.start) setCr({ start: dlocal(new Date(Date.now() - 6 * 3600 * 1000)), end: dlocal(new Date()) });
-      return;
-    }
-    const m = parseInt(v, 10);
-    setCustom(null);
-    setMins(m);
-    load({ mins: m, custom: null });
-  };
-  const applyCustom = () => {
-    const s = cr.start; const e = cr.end;
-    if (!s || !e || s >= e) { toast('请选择正确的起止时间', 'err'); return; }
-    const c = { start: fromInputTime(s), end: fromInputTime(e) };
-    setCustom(c);
-    load({ mins, custom: c });
-  };
-  const onZoom = (_, v) => {
-    if (v == null) return;
-    setZoom(v);
-    setRendered(true);
+  const tw = {
+    mins, custom,
+    setMins: (m) => { setCustom(null); setMins(m); load({ mins: m, custom: null }); },
+    setCustom: (c) => { setCustom(c); load({ mins, custom: c }); },
   };
   const onMeshOnly = (e) => {
     const on = e.target.checked;
     setMeshOnly(on);
     try { localStorage.setItem('mesh-only', on ? '1' : '0'); } catch (err) { /* 隐私模式 */ }
-    setRendered(true);
   };
   const toggleFs = () => {
     const el = (rootRef.current && rootRef.current.closest('main')) || document.documentElement;
@@ -529,16 +449,27 @@ export default function Pingmesh({ config, isAdmin }) {
     return diagnoseMatrixCells(cells);
   }, [rendered, allSources, allTargets, meshData, cfg]);
 
-  const onMetric = (_, v) => {
-    if (v == null) return;
+  const onMetric = (v) => {
     setMetric(v);
     try { localStorage.setItem('mesh-metric', v); } catch (e) { /* 隐私模式 */ }
-    setRendered(true);
   };
+
+  const events = useOpenEvents(dataTick);
+  // 宽屏首次打开时直接展开排在最前的故障链路; 之后由用户控制
+  const autoOpened = useRef(false);
+  useEffect(() => {
+    if (autoOpened.current || !windowDiag) return;
+    autoOpened.current = true;
+    const first = windowDiag.bad_cells > 0 && windowDiag.suspects[0];
+    const cell = first && (first.cells || [])[0];
+    if (!cell || window.innerWidth < PANEL_MIN_WIDTH) return;
+    const [src, dst] = cell.split('|');
+    setSel({ src, dst });
+  }, [windowDiag]);
 
   // 过滤后真正渲染的行列（支持关键词筛选与「仅异常行列」）
   const { sources, targets } = useMemo(() => {
-    let srcs = allSources;
+    let srcs = region ? allSources.filter((s) => regionOf(s.Name).id === region) : allSources;
     let tgts = allTargets;
     const kw = nodeFilter.trim().toLowerCase();
     if (kw) {
@@ -548,7 +479,7 @@ export default function Pingmesh({ config, isAdmin }) {
         return (nodeName(cfg, t) + ' ' + t + ' ' + (m.Group || '')).toLowerCase().includes(kw);
       });
       // 若只命中源或目标其中一侧，另一侧保留全部便于看完整出入向
-      if (srcs.length === 0 && tgts.length > 0) srcs = allSources;
+      if (srcs.length === 0 && tgts.length > 0 && !region) srcs = allSources;
       if (tgts.length === 0 && srcs.length > 0) tgts = allTargets;
     }
     if (badRowsOnly && rendered) {
@@ -571,7 +502,7 @@ export default function Pingmesh({ config, isAdmin }) {
       tgts = tgts.filter((t) => badT.has(t));
     }
     return { sources: srcs, targets: tgts };
-  }, [allSources, allTargets, nodeFilter, badRowsOnly, rendered, meshData, cfg]);
+  }, [allSources, allTargets, nodeFilter, region, badRowsOnly, rendered, meshData, cfg]);
 
   const activeDiag = diagMode === 'alert' ? alertDiag : windowDiag;
   const activeSuspect = activeDiag && activeDiag.suspects && focusIdx >= 0 && focusIdx < activeDiag.suspects.length
@@ -592,12 +523,10 @@ export default function Pingmesh({ config, isAdmin }) {
     return false;
   };
 
-  const cellPx = fit ? fit.cell : 96;
-  let stTotal = 0; let stOk = 0; let stBad = 0; let stFailNodes = 0;
-  const stDelays = [];
+  let failNodes = 0;
   const rows = sources.map((s) => {
     const row = meshData[s.Addr];
-    if (row && row.error) stFailNodes++;
+    if (row && row.error) failNodes++;
     const monitoredList = ((cfg.Network || {})[s.Addr] || {}).Ping || [];
     const rowHl = isRowHighlighted(s.Addr);
     const cells = targets.map((t) => {
@@ -613,18 +542,16 @@ export default function Pingmesh({ config, isAdmin }) {
         return <td key={t}><div className={'mesh-cell na' + (activeSuspect && !onAxis ? ' dim' : '')} title={err ? '节点不可达' : '无数据'}>{err ? '!' : ''}</div></td>;
       }
       const anom = delayLevel(c.avgdelay, c.loss, c.baseline) >= 3;
-      const heat = cellHeat(c);
-      stTotal++; stDelays.push(c.avgdelay || 0);
-      if (anom) stBad++; else stOk++;
+      const heat = cellHeat(c, metric);
       const cellLabel = `${s.Name} 到 ${nodeName(cfg, t)}，延迟 ${Math.round(c.avgdelay || 0)} 毫秒${c.loss ? `，丢包 ${c.loss}%` : ''}${anom ? '，异常' : ''}`;
       return (
         <td key={t}>
-          <div className={'mesh-cell' + (anom ? ' anom' : '') + (sel && sel.src === s.Addr && sel.dst === t ? ' sel' : '') + focusCls}
+          <div className={'mesh-cell' + (cellFault(c) ? ' anom' : '') + (sel && sel.src === s.Addr && sel.dst === t ? ' sel' : '') + focusCls}
             style={{ background: heat.bg, color: heat.fg }}
             role="button" tabIndex={0} aria-label={cellLabel}
             title={cellTip(s.Name, nodeName(cfg, t), c)} onClick={() => openCell(s.Addr, t)}
             onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); openCell(s.Addr, t); } }}>
-            <CellBody c={c} cellPx={cellPx} metric={metric} />
+            {cellText(c, metric)}
           </div>
         </td>
       );
@@ -636,160 +563,128 @@ export default function Pingmesh({ config, isAdmin }) {
       </tr>
     );
   });
-  const sortedDelays = stDelays.slice().sort((a, b) => a - b);
-  const stats = rendered && sources.length > 0
-    ? {
-      nodes: sources.length, links: stTotal, ok: stOk, bad: stBad,
-      p50: fmtPctl(pctl(sortedDelays, 0.5)), p95: fmtPctl(pctl(sortedDelays, 0.95)),
-    }
-    : { nodes: '-', links: '-', ok: '-', bad: '-', p50: '-', p95: '-' };
-
   const wrapStyle = fit ? {
-    '--mesh-cell-w': fit.cellW + 'px', '--mesh-cell-h': fit.cellH + 'px',
-    '--mesh-row': fit.rowW + 'px', '--mesh-gap': fit.gap + 'px',
-    '--mesh-font': fit.font + 'px', '--mesh-radius': fit.radius, '--mesh-head': fit.headH + 'px',
+    '--mesh-cell-w': `${fit.cellW}px`, '--mesh-cell-h': `${fit.cellH}px`, '--mesh-row': `${fit.rowW}px`, '--mesh-gap': `${fit.gap}px`,
+    '--mesh-font': `${fit.font}px`, '--mesh-radius': `${fit.radius}px`, '--mesh-head': `${fit.headH}px`,
   } : undefined;
-  const shownZoom = fit ? fit.zoom : zoom;
-  const zoomCls = [
-    shownZoom === 'compact' ? 'mesh-zoom-compact' : (shownZoom === 'heat' ? 'mesh-zoom-heat' : ''),
-    fit && fit.center ? 'mesh-fit-center' : 'mesh-fit-left',
-  ].filter(Boolean).join(' ');
+  const fsEl = isFs ? (document.fullscreenElement || document.webkitFullscreenElement) : undefined;
+  const faults = (activeDiag && activeDiag.bad_cells > 0 && activeDiag.suspects) || [];
+  const regions = REGIONS.filter((r) => allSources.some((s) => regionOf(s.Name).id === r.id));
+  const filters = (nodeFilter ? 1 : 0) + (meshOnly ? 1 : 0);
+  const openPop = (kind) => (e) => setPop({ el: e.currentTarget, kind });
+  const field = 'h-[30px] rounded-[7px] border border-border bg-card px-2 text-[13px] font-medium shadow-card max-[900px]:h-9';
 
   return (
-    <Box ref={rootRef}>
+    <div ref={rootRef} className="flex h-full max-[900px]:block">
       {fsStyles}
-      <div className={sel ? 'grid grid-cols-[minmax(0,1fr)_350px] items-start gap-3.5' : ''}>
-      <Panel
-        title="延迟矩阵"
-        sub={rendered && stTotal > 0 ? (
-          <>{stats.links} 条链路 · P50 {stats.p50} · P95 {stats.p95} · {stats.bad > 0 ? <b style={{ color: palette.red }}>{stats.bad} 条异常</b> : '没有异常'}{stFailNodes > 0 && <b style={{ color: palette.red }}> · {stFailNodes} 个探测源无法访问</b>}</>
-        ) : '行是探测源，列是目标'}
-        actions={(
-          <>
-            {loading && <Spinner />}
-            <Box component="label" sx={{ display: 'flex', alignItems: 'center', gap: '7px', fontSize: 12.5, color: palette.text2, cursor: 'pointer' }}>
-              <Switch checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} disableRipple sx={switchSx} />
-              自动刷新
-            </Box>
-            <Button size="small" variant="outlined" sx={btnSx} onClick={() => load(queryRef.current, { refreshConfig: true, fresh: true })}>刷新</Button>
-            <Button size="small" variant="outlined" sx={btnSx} title="投到监控大屏，按 Esc 退出" onClick={toggleFs}>
-              {isFs ? '退出全屏' : '全屏'}
-            </Button>
-          </>
-        )}
-      >
-        <ToolbarBox sx={{ gap: '10px 14px', [MOBILE]: { p: '10px 12px', gap: '10px' }, '& .tb-label': { [MOBILE]: { display: 'none' } } }}>
-          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', minWidth: 0 }}>
-            <span className="tb-label"><ToolbarLabel>视图</ToolbarLabel></span>
-            <ToggleButtonGroup exclusive size="small" value={metric} onChange={onMetric}
-              sx={{ ...segSx, '& .MuiToggleButton-root': { py: '6px', px: '12px', lineHeight: 1.25, fontWeight: 700 } }}>
-              {METRICS.map((m) => <ToggleButton key={m.v} value={m.v} title={m.title}>{m.label}</ToggleButton>)}
-            </ToggleButtonGroup>
-          </Box>
-          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', minWidth: 0 }}>
-            <span className="tb-label"><ToolbarLabel>时间</ToolbarLabel></span>
-            <ToggleButtonGroup exclusive size="small" value={seg} onChange={onSeg} sx={segSx}>
-              {WINDOWS.map((w) => <ToggleButton key={w.v} value={w.v}>{w.label}</ToggleButton>)}
-            </ToggleButtonGroup>
-            {seg === 'custom' && (
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: '10px' }}>
-                <TextField size="small" type="datetime-local" value={cr.start} sx={inputSx}
-                  onChange={(e) => setCr((x) => ({ ...x, start: e.target.value }))} />
-                <Typography component="span" sx={{ color: palette.text3 }}>~</Typography>
-                <TextField size="small" type="datetime-local" value={cr.end} sx={inputSx}
-                  onChange={(e) => setCr((x) => ({ ...x, end: e.target.value }))} />
-                <Button size="small" variant="contained" sx={btnSx} onClick={applyCustom}>应用</Button>
-              </Box>
+      <section aria-label="延迟矩阵" className="flex min-w-0 flex-1 flex-col min-[901px]:min-h-0 min-[901px]:px-5 min-[901px]:pb-2.5 min-[901px]:pt-[18px]">
+        <TopbarTime tw={tw} presets={PRESETS} />
+        <div className="mb-3 flex flex-wrap items-center gap-2.5">
+          <Segmented label="指标" value={metric} onChange={onMetric} options={METRICS} />
+          <select aria-label="区域" title="按探测源所在区域筛选" value={region} onChange={(e) => setRegion(e.target.value)} className={field}>
+            <option value="">全部区域</option>
+            {regions.map((r) => <option key={r.id} value={r.id}>{r.label}</option>)}
+          </select>
+          <Button aria-pressed={badRowsOnly} onClick={() => setBadRowsOnly((v) => !v)} title="只保留有异常的行和列" className={badRowsOnly ? 'border-danger-line bg-danger-soft text-danger hover:bg-danger-soft' : ''}>只看异常</Button>
+          {faults.length > 0 && <Button onClick={openPop('fault')} className="text-danger"><Dot tone="bad" />{faults.length} 处故障</Button>}
+          {activeSuspect && <Button variant="ghost" onClick={() => setFocusIdx(-1)}>取消高亮</Button>}
+          <Button onClick={openPop('more')}><ListFilter />更多{filters > 0 && <Tag tone="ok">{filters}</Tag>}</Button>
+          {loading && <Spinner />}
+          {failNodes > 0 && <span className="text-xs text-danger">{failNodes} 个探测源无法访问</span>}
+          <span className="ml-auto text-xs text-muted max-[1100px]:hidden">行是探测源，列是目标，{UNIT_HINT[metric]}</span>
+        </div>
+
+        <div className="flex min-h-0 flex-1 flex-col rounded-[10px] border border-border bg-card p-2 shadow-card">
+          <MeshBox ref={wrapRef} className={cn('min-h-0 flex-1', zoom === 'compact' && 'mesh-zoom-compact', zoom === 'heat' && 'mesh-zoom-heat')} style={wrapStyle}>
+            {sources.length === 0 || targets.length === 0 ? (
+              <EmptyState>{allSources.length === 0 ? '没有启用探测的源节点，请到「系统配置 - 节点管理」开启' : badRowsOnly ? '当前时间范围内没有异常链路' : '没有匹配的节点'}</EmptyState>
+            ) : (
+              <table className="mesh-table">
+                <tbody>
+                  <tr>
+                    <th className="row-h corner"><span className="sr-only">探测源和目标</span></th>
+                    {targets.map((t) => (
+                      <th key={t} className={'col-h' + (isColHighlighted(t) ? ' hl-head' : '')} title={nodeName(cfg, t) + ' · ' + t}>
+                        <span className="col-name">{nodeName(cfg, t)}</span>
+                        <span className="col-ip mono">{t}</span>
+                      </th>
+                    ))}
+                  </tr>
+                  {rows}
+                </tbody>
+              </table>
             )}
-          </Box>
-          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', minWidth: 0 }}>
-            <span className="tb-label"><ToolbarLabel>密度</ToolbarLabel></span>
-            <ToggleButtonGroup exclusive size="small" value={zoom} onChange={onZoom} sx={segSx}>
-              {ZOOMS.map((z) => <ToggleButton key={z.v} value={z.v} title={z.title}>{z.label}</ToggleButton>)}
-            </ToggleButtonGroup>
-          </Box>
-          <Box component="label" title="隐藏 DNS 等纯被测目标，只看探测节点之间的 Mesh" sx={{
-            display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: 12.5, fontWeight: 600, color: palette.text2,
-            cursor: 'pointer', userSelect: 'none', p: '5px 10px', borderRadius: 2, border: `1px solid ${palette.border}`, bgcolor: '#fff',
-            '&:hover': { borderColor: '#bbdfca', color: palette.primary },
-          }}>
-            <Checkbox checked={meshOnly} onChange={onMeshOnly} disableRipple size="small"
-              sx={{ p: 0, '&.Mui-checked': { color: palette.primary }, '& svg': { fontSize: 18 } }} />
-            <span>仅节点 Mesh</span>
-          </Box>
-          <Box component="label" title="仅聚焦存在异常格的源行与目标列，大矩阵排障时直接收敛到故障区" sx={{
-            display: 'inline-flex', alignItems: 'center', gap: '7px', fontSize: 12.5, fontWeight: 600,
-            color: badRowsOnly ? '#b91c1c' : palette.text2,
-            cursor: 'pointer', userSelect: 'none', p: '5px 10px', borderRadius: 2,
-            border: `1px solid ${badRowsOnly ? '#fca5a5' : palette.border}`,
-            bgcolor: badRowsOnly ? '#fef2f2' : '#fff',
-            '&:hover': { borderColor: '#fca5a5', color: '#b91c1c' },
-          }}>
-            <Checkbox checked={badRowsOnly} onChange={(e) => setBadRowsOnly(e.target.checked)} disableRipple size="small"
-              sx={{ p: 0, color: '#767676', '&.Mui-checked': { color: '#ef4444' }, '& svg': { fontSize: 18 } }} />
-            <span>仅聚焦异常</span>
-          </Box>
-          <TextField size="small" placeholder="筛选节点名/IP/分组" value={nodeFilter}
-            onChange={(e) => setNodeFilter(e.target.value)}
-            sx={{ width: 156, '& .MuiOutlinedInput-input': { py: '5.5px', px: '9px', fontSize: 12.5 } }} />
-        </ToolbarBox>
+          </MeshBox>
+        </div>
 
-        <MatrixDiagnosisBar
-          diag={activeDiag}
-          mode={diagMode}
-          onMode={setDiagMode}
-          loading={diagMode === 'alert' && alertDiagLoading}
-          onRefreshAlert={fetchAlertDiag}
-          focusIdx={focusIdx}
-          onFocus={(i) => setFocusIdx((cur) => (cur === i ? -1 : i))}
-        />
+        <div className="flex flex-wrap items-center gap-x-4 gap-y-1.5 pt-2.5 text-xs text-secondary">
+          {LEGENDS[metric].map((t, i) => <Legend key={t} color={GREENS[i]}>{t}</Legend>)}
+          <Legend color={WARN_BG}>延迟高出基线 10% 以上</Legend>
+          <Legend color={BAD_BG}>丢包 5% 以上</Legend>
+        </div>
+      </section>
 
-        <Box ref={wrapRef} className={zoomCls} sx={meshSx} style={wrapStyle}>
-          {sources.length === 0 ? (
-            <table className="mesh-table"><tbody><tr><td>
-              <EmptyState>没有启用探测的源节点，请到「系统配置 - 节点管理」开启</EmptyState>
-            </td></tr></tbody></table>
-          ) : (
-            <table className="mesh-table">
-              <tbody>
-                <tr>
-                  <th className="row-h corner">源 \ 目标</th>
-                  {targets.map((t) => (
-                    <th key={t} className={'col-h' + (isColHighlighted(t) ? ' hl-head' : '')} title={nodeName(cfg, t) + ' · ' + t}>
-                      <span className="col-name">{nodeName(cfg, t)}</span>
-                      <span className="col-ip mono">{t}</span>
-                    </th>
-                  ))}
-                </tr>
-                {rows}
-              </tbody>
-            </table>
-          )}
-        </Box>
+      {sel && !compact && (
+        <LinkPanel cfg={cfg} meshData={meshData} src={sel.src} dst={sel.dst} mins={mins} custom={custom} tick={dataTick} events={events}
+          onSwap={() => setSel({ src: sel.dst, dst: sel.src })} onClose={() => setSel(null)} onFull={() => openChart(sel.src, sel.dst)}
+          onMtr={() => navigate(`/tools.html?type=mtr&from=${encodeURIComponent(sel.src)}&target=${encodeURIComponent(sel.dst)}`)}
+          onMute={isAdmin ? () => navigate(`/alerts.html?mute=${encodeURIComponent(`${sel.src}|${sel.dst}`)}`) : null} />
+      )}
 
-        <Box sx={{
-          display: 'flex', alignItems: 'center', gap: '14px', flexWrap: 'wrap', fontSize: 12, color: palette.text2,
-          pt: '4px', borderTop: '1px solid #f1f5f9', mt: '14px', [MOBILE]: { gap: '10px' },
-        }}>
-          {LEGEND.map(([c, t]) => <Legend key={t} sq={{ background: c }}>{t}</Legend>)}
-          <Legend sq={{ outline: `2px solid ${palette.red}`, outlineOffset: '-2px', background: '#fff' }}>异常(红框)</Legend>
-          <Legend sq={SELF_LEGEND}>自身</Legend>
-        </Box>
-      </Panel>
-        {sel && (
-          <LinkPanel cfg={cfg} meshData={meshData} src={sel.src} dst={sel.dst} mins={mins} custom={custom} tick={dataTick}
-            onSwap={() => setSel({ src: sel.dst, dst: sel.src })} onClose={() => setSel(null)} onFull={() => openChart(sel.src, sel.dst)}
-            onMtr={() => navigate(`/tools.html?type=mtr&from=${encodeURIComponent(sel.src)}&target=${encodeURIComponent(sel.dst)}`)}
-            onMute={isAdmin ? () => navigate(`/alerts.html?mute=${encodeURIComponent(`${sel.src}|${sel.dst}`)}`) : null} />
+      {/* 切换全屏会换挂载点, 用 key 重建, 否则关闭动画中断会残留一层透明遮罩 */}
+      <Popover key={isFs ? 'fs' : 'page'} open={!!pop} anchorEl={pop && pop.el} onClose={() => setPop(null)} container={fsEl}
+        anchorOrigin={{ vertical: 'bottom', horizontal: 'left' }} slotProps={{ paper: { sx: { mt: '6px', width: 'min(360px, calc(100vw - 24px))' } } }}>
+        {pop && pop.kind === 'fault' && (
+          <div className="p-1.5">
+            {faults.map((s, i) => (
+              <button key={`${s.kind}|${s.node}|${s.peer || ''}`} type="button" aria-pressed={i === focusIdx}
+                onClick={() => {
+                  const cell = (s.cells || [])[0];
+                  setFocusIdx(i); setPop(null);
+                  if (cell && window.innerWidth >= PANEL_MIN_WIDTH) { const [src, dst] = cell.split('|'); setSel({ src, dst }); }
+                }}
+                className={cn('block w-full rounded-[7px] px-3 py-2.5 text-left outline-none hover:bg-accent focus-visible:bg-accent', i === focusIdx && 'bg-danger-soft hover:bg-danger-soft')}>
+                <span className="flex items-center gap-2"><b className="min-w-0 flex-1 truncate font-mono text-[13px] font-semibold">{s.kind.startsWith('node_') ? s.node : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`}</b><Tag tone="bad">{s.kind_label}</Tag></span>
+                <span className="mt-1 block text-xs leading-relaxed text-secondary">{s.evidence}</span>
+                <span className="mt-0.5 block text-xs text-muted">置信度 {s.confidence}% · 覆盖 {s.covered} 条异常{s.max_loss > 0 ? ` · 最高丢包 ${Number(s.max_loss).toFixed(1)}%` : ''}</span>
+              </button>
+            ))}
+            <p className="border-t border-line px-3 pb-1.5 pt-2 text-xs text-muted">点一条，在矩阵里高亮它影响的格子</p>
+          </div>
         )}
-      </div>
+        {pop && pop.kind === 'more' && (
+          <div className="flex flex-col gap-3.5 p-4 text-[13px]">
+            <label className="flex h-9 items-center gap-2 rounded-[7px] border border-border px-2.5 focus-within:ring-2 focus-within:ring-primary/40">
+              <Search className="size-3.5 shrink-0 text-muted" />
+              <input value={nodeFilter} onChange={(e) => setNodeFilter(e.target.value)} placeholder="筛选节点名、IP 或分组" className="min-w-0 flex-1 bg-transparent outline-none!" />
+            </label>
+            <Row label="格子大小"><Segmented label="格子大小" value={zoom} onChange={setZoom} options={ZOOMS} /></Row>
+            <Row label="故障定位依据" tip="当前矩阵：按所选时间范围；报警规则：按报警阈值，和通知一致">
+              <Segmented label="故障定位依据" value={diagMode} onChange={setDiagMode} options={[{ v: 'window', label: '当前矩阵' }, { v: 'alert', label: '报警规则' }]} />
+            </Row>
+            {diagMode === 'alert' && <Row label="报警规则结果"><Button disabled={alertDiagLoading} onClick={fetchAlertDiag}>{alertDiagLoading ? '计算中' : '重新计算'}</Button></Row>}
+            <label className="flex cursor-pointer items-center justify-between" title="隐藏 DNS 等只被探测的目标">只看探测节点之间<input type="checkbox" className="size-4 accent-primary" checked={meshOnly} onChange={onMeshOnly} /></label>
+            <label className="flex cursor-pointer items-center justify-between">每分钟自动刷新<input type="checkbox" className="size-4 accent-primary" checked={autoRefresh} onChange={(e) => setAutoRefresh(e.target.checked)} /></label>
+            <div className="flex gap-2 border-t border-line pt-3.5">
+              <Button onClick={() => { setPop(null); load(queryRef.current, { refreshConfig: true, fresh: true }); }}>立即刷新</Button>
+              <Button onClick={() => { setPop(null); toggleFs(); }}>{isFs ? '退出全屏' : '全屏'}</Button>
+            </div>
+          </div>
+        )}
+      </Popover>
       {isFs ? (
-        <ThemeProvider theme={(outer) => withDialogContainer(outer, document.fullscreenElement || document.webkitFullscreenElement)}>
+        <ThemeProvider theme={(outer) => withDialogContainer(outer, fsEl)}>
           <PingChartDialog chart={chart} onClose={() => setChart(null)} />
         </ThemeProvider>
       ) : <PingChartDialog chart={chart} onClose={() => setChart(null)} />}
-    </Box>
+    </div>
   );
+}
+
+const MeshBox = styled('div')(({ theme }) => theme.unstable_sx(meshSx));
+
+function Row({ label, tip, children }) {
+  return <div className="flex items-center justify-between gap-3" title={tip}><span>{label}</span>{children}</div>;
 }
 
 // 全屏时弹窗默认挂在 body 上会被遮住, 改挂到全屏元素内
@@ -800,110 +695,6 @@ function withDialogContainer(outer, container) {
   return { ...outer, components: { ...comps, MuiDialog: { ...dlg, defaultProps: { ...dlg.defaultProps, container } } } };
 }
 
-function Legend({ sq, children }) {
-  return (
-    <Box component="span" sx={{ display: 'inline-flex', alignItems: 'center', gap: '6px' }}>
-      <Box component="span" sx={{ width: 12, height: 12, borderRadius: '3px', display: 'inline-block', flex: 'none', boxShadow: 'inset 0 0 0 1px rgba(15,23,42,.06)', ...sq }} />
-      {children}
-    </Box>
-  );
+function Legend({ color, children }) {
+  return <span className="inline-flex items-center gap-1.5"><span className="size-3 rounded-[3px] shadow-[inset_0_0_0_1px_rgba(15,23,42,.06)]" style={{ background: color }} />{children}</span>;
 }
-
-const SUSPECT_TONE = {
-  node_both: 'red',
-  node_out: 'orange',
-  node_in: 'orange',
-  link_bi: 'red',
-  link_uni: 'yellow',
-};
-
-function MatrixDiagnosisBar({ diag, mode, onMode, loading, onRefreshAlert, focusIdx, onFocus }) {
-  const suspects = (diag && diag.suspects) || [];
-  const hasBad = diag && diag.bad_cells > 0 && suspects.length > 0;
-
-  return (
-    <Box sx={{
-      mb: 1.5, px: 1.75, py: hasBad ? 1.5 : 1, borderRadius: '10px',
-      border: `1px solid ${hasBad ? '#f3c6cc' : palette.border}`,
-      bgcolor: '#fff',
-      transition: 'all .15s',
-    }}>
-      <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25, flexWrap: 'wrap' }}>
-        <Badge tone={hasBad ? 'red' : 'green'} dot>矩阵定位</Badge>
-        <Typography sx={{ fontSize: 13, fontWeight: 700, color: palette.text }}>
-          {!diag
-            ? (loading ? '正在采集实时告警矩阵...' : '等待矩阵数据加载...')
-            : hasBad
-              ? `${diag.headline}（${diag.total_cells} 条链路中 ${diag.bad_cells} 条异常，点卡片在矩阵里高亮）`
-              : `全网正常 · ${diag.total_cells} / ${diag.total_cells} 条监测链路均无异常`}
-        </Typography>
-        {diag && (diag.unreachable_probes || []).length > 0 && (
-          <Badge tone="orange">不可达探针: {diag.unreachable_probes.join('、')}</Badge>
-        )}
-        <Box sx={{ flex: 1 }} />
-        {focusIdx >= 0 && (
-          <Button size="small" variant="outlined" onClick={() => onFocus(focusIdx)}
-            sx={{ py: '2px', px: 1, fontSize: 12, minWidth: 0, color: '#b91c1c', borderColor: '#fca5a5', bgcolor: '#fff' }}>
-            取消高亮
-          </Button>
-        )}
-        <ToggleButtonGroup exclusive size="small" value={mode} onChange={(_, v) => v && onMode(v)}
-          sx={{ bgcolor: '#fff', '& .MuiToggleButton-root': { py: '3px', px: '10px', fontSize: 12, lineHeight: 1.2 } }}>
-          <ToggleButton value="window" title="按当前所选时间窗（含历史回溯）的矩阵指标定位">矩阵窗口</ToggleButton>
-          <ToggleButton value="alert" title="按主节点实时告警规则阈值定位（与企微告警完全同源）">告警规则</ToggleButton>
-        </ToggleButtonGroup>
-        {mode === 'alert' && (
-          <Button size="small" variant="outlined" disabled={loading} onClick={onRefreshAlert}
-            sx={{ py: '3px', px: 1, fontSize: 12, minWidth: 0, bgcolor: '#fff' }}>
-            {loading ? '诊断中...' : '重算'}
-          </Button>
-        )}
-      </Box>
-
-      {hasBad && (
-        <Box sx={{
-          mt: 1.25, display: 'grid', gap: 1,
-          gridTemplateColumns: 'repeat(auto-fill, minmax(min(100%, 380px), 1fr))',
-        }}>
-          {suspects.map((s, idx) => {
-            const active = idx === focusIdx;
-            const title = s.kind.startsWith('node_')
-              ? s.node
-              : `${s.node} ${s.kind === 'link_bi' ? '↔' : '→'} ${s.peer}`;
-            return (
-              <Box key={`${s.kind}|${s.node}|${s.peer || ''}|${idx}`} onClick={() => onFocus(idx)}
-                sx={{
-                  p: '10px 12px', borderRadius: '8px', cursor: 'pointer', userSelect: 'none',
-                  bgcolor: active ? '#fef2f2' : '#fff',
-                  border: `1.5px solid ${active ? '#ef4444' : palette.border}`,
-                  boxShadow: active ? '0 0 0 2px rgba(239,68,68,.15)' : 'none',
-                  transition: 'all .12s',
-                  '&:hover': { borderColor: '#f87171', bgcolor: '#fffafa' },
-                }}>
-                <Box sx={{ display: 'flex', alignItems: 'center', gap: 0.75, flexWrap: 'wrap', mb: 0.5 }}>
-                  <Badge tone={SUSPECT_TONE[s.kind] || 'red'}>{s.kind_label}</Badge>
-                  <Typography component="span" sx={{ fontWeight: 800, fontSize: 13.5, color: palette.text }}>{title}</Typography>
-                  <Box sx={{ flex: 1 }} />
-                  <Badge tone="indigo">置信度 {s.confidence}%</Badge>
-                </Box>
-                <Typography sx={{ fontSize: 12, color: palette.text2, lineHeight: 1.45 }}>
-                  {s.evidence}
-                </Typography>
-                <Box sx={{ mt: 0.5, display: 'flex', alignItems: 'center', gap: 1.25, fontSize: 11.5, color: palette.text3, fontFamily: mono }}>
-                  <span>覆盖 {s.covered} 条异常</span>
-                  {s.max_loss > 0 && <span>峰值丢包 {Number(s.max_loss).toFixed(1)}%</span>}
-                  {s.max_delay > 0 && <span>峰值延迟 {Number(s.max_delay).toFixed(1)}ms</span>}
-                  <Box sx={{ flex: 1 }} />
-                  <Box component="span" sx={{ color: active ? '#b91c1c' : palette.primary, fontFamily: 'inherit', fontWeight: 600 }}>
-                    {active ? '已高亮' : '矩阵高亮 →'}
-                  </Box>
-                </Box>
-              </Box>
-            );
-          })}
-        </Box>
-      )}
-    </Box>
-  );
-}
-

@@ -1,20 +1,25 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Box, Button, Dialog, DialogActions, DialogContent, DialogTitle, FormControlLabel, IconButton, Link, MenuItem,
-  Radio, RadioGroup, Switch, Table, TableBody, TableCell, TableHead, TableRow, TextField, ToggleButton, ToggleButtonGroup, Typography,
+  Radio, RadioGroup, Switch, Table, TableBody, TableCell, TableHead, TableRow, TextField, Typography,
 } from '@mui/material';
 import CloseIcon from '@mui/icons-material/Close';
-import { Badge, EmptyState, Panel, Spinner, ToolbarBox, ToolbarLabel, ResponsiveTable } from '../components/ui';
+import { Badge, EmptyState, Panel, Spinner, ResponsiveTable } from '../components/ui';
 import MtrTable from '../components/MtrTable';
 import { useConfirm, useToast } from '../components/Feedback';
 import { dlocal, fmtBeijing, getJSON, nestedQs, nodeBase, nodeName, postForm, runPool } from '../api';
+import { Download, MoreHorizontal, Search } from 'lucide-react';
 import { Topbar } from '../components/Shell';
+import { Button as UiButton } from '../components/shadcn/button';
+import { Card, Dot, Segmented, Tag } from '../components/shadcn/primitives';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from '../components/shadcn/dropdown-menu';
 import { ChannelsCard, ClusterCard } from './alerts/OpsCards';
 import { useApp } from '../boot';
 import { mono, palette } from '../theme';
+import { cn } from '../lib/utils';
 
 const RANGES = [
-  { v: 'today', label: '今天' }, { v: '24h', label: '近24小时' }, { v: '7d', label: '近7天' }, { v: 'custom', label: '自定义' },
+  { v: '24h', label: '最近 24 小时' }, { v: 'today', label: '今天' }, { v: '7d', label: '最近 7 天' }, { v: 'custom', label: '自定义时间' },
 ];
 const MUTE_OPTIONS = [
   { v: '60', label: '1 小时' }, { v: '360', label: '6 小时' }, { v: '1440', label: '24 小时' },
@@ -24,6 +29,8 @@ const TYPE_TAGS = {
   delay: ['yellow', '延迟'], loss: ['red', '丢包率'], jitter: ['indigo', '抖动'], quality: ['gray', '质量异常'],
 };
 const PAGE_SIZE = 25;
+const FIELD = 'h-[30px] rounded-[7px] border border-border bg-card px-2 text-[13px] font-medium shadow-card max-[900px]:h-9';
+const ROW = 'grid w-full grid-cols-[130px_minmax(0,1.7fr)_110px_minmax(0,1.3fr)_minmax(110px,auto)_110px] items-center gap-4 px-4 max-[800px]:grid-cols-[1fr_auto] max-[800px]:gap-x-3 max-[800px]:gap-y-1.5';
 
 const parseTs = (v) => new Date(String(v).replace(' ', 'T') + '+08:00').getTime();
 function durationText(ev) {
@@ -167,14 +174,14 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
       .catch(() => toast('请求失败', 'err'))
       .finally(() => setSwitchBusy(false));
   };
-  const [range, setRange] = useState('today');
+  const [range, setRange] = useState('24h');
   const [crStart, setCrStart] = useState('');
   const [crEnd, setCrEnd] = useState('');
   const [rows, setRows] = useState([]);
   const [events, setEvents] = useState([]);
   const [eventOpen, setEventOpen] = useState(null);
   const [showLinks, setShowLinks] = useState(false);
-  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'open' | 'closed'
+  const [statusFilter, setStatusFilter] = useState('all'); // 'all' | 'open' | 'closed' | 'muted'
   const [count, setCount] = useState(null);
   const [loading, setLoading] = useState(false);
   const [query, setQuery] = useState('');
@@ -203,7 +210,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
   const exportCsv = () => {
     const head = ['事件', '故障位置', '类型', '触发原因', '级别', '状态', '开始时间', '恢复时间', '持续时间', '处理说明'];
     const body = eventView.map((ev) => [`#${ev.id}`, ev.headline, eventKind(ev), eventReason(ev), ev.severity === 'warning' ? '警告' : '严重',
-      ev.open ? '未恢复' : '已恢复', ev.opened, ev.closed || '', durationText(ev), ev.ack_reason || '']);
+      ev.open ? '处理中' : '已恢复', ev.opened, ev.closed || '', durationText(ev), ev.ack_reason || '']);
     const a = document.createElement('a');
     a.href = URL.createObjectURL(new Blob(['\ufeff' + [head, ...body].map((x) => x.map(csvCell).join(',')).join('\r\n')], { type: 'text/csv;charset=utf-8' }));
     a.download = `pingmesh-alerts-${fmtBeijing(new Date()).replace(/[ :]/g, '-')}.csv`;
@@ -301,7 +308,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
   }, [cfg, timeout, loadMutes]);
 
   useEffect(() => {
-    getdata('today');
+    getdata('24h');
     return () => {
       if (alertCtrl.current) alertCtrl.current.abort();
       if (muteCtrl.current) muteCtrl.current.abort();
@@ -344,6 +351,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
 
   const pagedEvents = useMemo(() => eventView.slice((evPage - 1) * PAGE_SIZE, evPage * PAGE_SIZE), [eventView, evPage]);
   const pagedLinks = useMemo(() => filteredLinks.slice((linkPage - 1) * PAGE_SIZE, linkPage * PAGE_SIZE), [filteredLinks, linkPage]);
+  const openCount = events.filter((ev) => ev.open).length;
   const linksVisible = showLinks || (!loading && events.length === 0 && count > 0);
 
   // 链路级确认（同步通知主节点停止对应事件催办）
@@ -394,6 +402,8 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
   useEffect(() => {
     const [f, t] = (new URLSearchParams(window.location.search).get('mute') || '').split('|');
     const net = cfg.Network || {};
+    // 只带一个 IP 时是屏蔽整个节点(⌘K 面板)
+    if (isAdmin && net[f] && !t) { openGlobalMuteModal(); setMuteTargetInput(f); return; }
     if (!isAdmin || !net[f] || !net[t]) return;
     openMute({ Fromip: f, Fromname: nodeName(cfg, f), Targetip: t, Targetname: nodeName(cfg, t) });
     setMuteScope('link');
@@ -474,13 +484,47 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
         </Box>
       )}
 
-      {mutes.length > 0 && (
-        <Panel flat sx={{ mb: 2 }} title={<>屏蔽中的目标 <Badge tone="yellow">{mutes.length} 个</Badge></>}
-          sub="屏蔽期间仍记录告警，但不发送任何通知；全网屏蔽会自动同步至备机，到期自动恢复"
-          actions={isAdmin && (
-            <Button variant="outlined" size="small" sx={btnSm} onClick={openGlobalMuteModal}>新增全网屏蔽</Button>
-          )}>
-          <ResponsiveTable sx={{ px: { xs: '10px', sm: 0 } }}>
+      <div className="mb-3 flex flex-wrap items-center gap-2.5">
+        <Segmented label="状态" value={statusFilter} onChange={setStatusFilter} options={[
+          { v: 'open', label: `处理中 ${openCount}` }, { v: 'all', label: `全部 ${events.length}` }, { v: 'closed', label: `已恢复 ${events.length - openCount}` }, { v: 'muted', label: `已屏蔽 ${mutes.length}` },
+        ]} />
+        <select aria-label="时间范围" value={range} onChange={(e) => pickRange(e.target.value)} className={FIELD}>
+          {RANGES.map((o) => <option key={o.v} value={o.v}>{o.label}</option>)}
+        </select>
+        {range === 'custom' && (
+          <div className="flex min-w-0 flex-wrap items-center gap-1.5">
+            <input type="datetime-local" aria-label="开始时间（北京时间）" value={crStart} onChange={(e) => setCrStart(e.target.value)} className={cn(FIELD, 'min-w-0')} />
+            <span className="text-muted">~</span>
+            <input type="datetime-local" aria-label="结束时间（北京时间）" value={crEnd} onChange={(e) => setCrEnd(e.target.value)} className={cn(FIELD, 'min-w-0')} />
+            <UiButton variant="default" onClick={applyCustom}>应用</UiButton>
+          </div>
+        )}
+        {loading && <Spinner />}
+        <div className="ml-auto flex items-center gap-2.5 max-[700px]:ml-0 max-[700px]:w-full">
+          <label className="flex h-[30px] w-44 items-center gap-2 rounded-[7px] border border-border bg-card px-2 focus-within:ring-2 focus-within:ring-primary/40 max-[900px]:h-9 max-[700px]:flex-1">
+            <Search className="size-3.5 shrink-0 text-muted" />
+            <input value={query} onChange={(e) => setQuery(e.target.value)} placeholder="节点 / 事件编号" className="min-w-0 flex-1 bg-transparent text-[13px] outline-none! placeholder:text-muted" />
+          </label>
+          <UiButton disabled={eventView.length === 0} onClick={exportCsv}><Download />导出 CSV</UiButton>
+          <DropdownMenu modal={false}>
+            <DropdownMenuTrigger asChild><UiButton size="icon" className="size-[30px] max-[900px]:size-9" aria-label="更多操作" title="更多操作"><MoreHorizontal /></UiButton></DropdownMenuTrigger>
+            <DropdownMenuContent align="end">
+              <DropdownMenuItem onSelect={() => setShowLinks((v) => !v)}>{showLinks ? '收起链路明细' : `查看链路明细${count > 0 ? `（${count}）` : ''}`}</DropdownMenuItem>
+              {isAdmin && <DropdownMenuItem onSelect={openGlobalMuteModal}>新增屏蔽</DropdownMenuItem>}
+              <DropdownMenuItem onSelect={() => getdata(range, { fresh: true })}>刷新</DropdownMenuItem>
+            </DropdownMenuContent>
+          </DropdownMenu>
+        </div>
+      </div>
+
+      {statusFilter === 'muted' ? (
+        <Card className="overflow-hidden">
+          <div className="flex items-center gap-3 border-b border-line px-4 py-2.5 text-[13px] text-secondary">
+            <span className="flex-1">屏蔽期间照常记录，只是不发通知；到期自动恢复</span>
+            {isAdmin && <UiButton onClick={openGlobalMuteModal}>新增屏蔽</UiButton>}
+          </div>
+          {mutes.length === 0 ? <EmptyState>没有屏蔽中的目标</EmptyState> : (
+          <ResponsiveTable>
             <Table sx={tableSx}>
               <TableHead>
                 <TableRow>
@@ -511,100 +555,32 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
               </TableBody>
             </Table>
           </ResponsiveTable>
-        </Panel>
-      )}
-
-      <Panel
-        title={<>事件 {events.length > 0 && <Badge tone="gray">{events.length}</Badge>}</>}
-        sub="编号与收到的通知一致"
-        actions={(
-          <>
-            {loading && <Spinner />}
-            {isAdmin && mutes.length === 0 && (
-              <Button variant="outlined" size="small" sx={btnSm} onClick={openGlobalMuteModal}>新增全网屏蔽</Button>
-            )}
-            <Button variant="outlined" size="small" sx={btnSm} disabled={eventView.length === 0} onClick={exportCsv}>导出 CSV</Button>
-            <Button variant="outlined" size="small" sx={btnSm} onClick={() => setShowLinks((v) => !v)}>
-              {linksVisible ? '收起链路明细' : `链路明细${count > 0 ? ` (${count})` : ''}`}
-            </Button>
-          </>
-        )}
-        bodySx={{ pt: '14px', pb: { xs: '14px', md: 2.25 }, px: { xs: '14px', md: 2.25 } }}
-      >
-        <ToolbarBox sx={{ flexWrap: 'nowrap', overflowX: 'auto', '@media (max-width:600px)': { flexWrap: 'wrap', overflowX: 'visible', '& > *': { width: '100%' } } }}>
-          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, flexWrap: 'wrap', minWidth: 0 }}>
-            <Box sx={{ display: { xs: 'none', md: 'inline' } }}><ToolbarLabel>范围</ToolbarLabel></Box>
-            <ToggleButtonGroup exclusive size="small" value={range} sx={{ flexShrink: 0, flexWrap: 'nowrap' }}>
-              {RANGES.map((o) => <ToggleButton key={o.v} value={o.v} onClick={() => pickRange(o.v)} sx={{ py: '6px', lineHeight: 'normal' }}>{o.label}</ToggleButton>)}
-            </ToggleButtonGroup>
-            {range === 'custom' && (
-              <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.25 }}>
-                <TextField size="small" type="datetime-local" value={crStart} onChange={(e) => setCrStart(e.target.value)}
-                  sx={{ width: 185, '& input': { p: '6px 8px' } }} />
-                <Box component="span" sx={muted}>~</Box>
-                <TextField size="small" type="datetime-local" value={crEnd} onChange={(e) => setCrEnd(e.target.value)}
-                  sx={{ width: 185, '& input': { p: '6px 8px' } }} />
-                <Button variant="contained" size="small" onClick={applyCustom} sx={{ ...btnSm, color: '#fff', flexShrink: 0 }}>查询</Button>
-              </Box>
-            )}
-          </Box>
-          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
-            <Box sx={{ display: { xs: 'none', md: 'inline' } }}><ToolbarLabel>状态</ToolbarLabel></Box>
-            <ToggleButtonGroup exclusive size="small" value={statusFilter} onChange={(_, v) => v && setStatusFilter(v)} sx={{ flexShrink: 0 }}>
-              <ToggleButton value="all" sx={{ py: '6px', lineHeight: 'normal' }}>全部</ToggleButton>
-              <ToggleButton value="open" sx={{ py: '6px', lineHeight: 'normal' }}>进行中</ToggleButton>
-              <ToggleButton value="closed" sx={{ py: '6px', lineHeight: 'normal' }}>已恢复</ToggleButton>
-            </ToggleButtonGroup>
-          </Box>
-          <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 1, minWidth: 0 }}>
-            <Box sx={{ display: { xs: 'none', md: 'inline' } }}><ToolbarLabel>筛选</ToolbarLabel></Box>
-            <TextField size="small" value={query} placeholder="节点 / 事件编号..." onChange={(e) => setQuery(e.target.value)}
-              sx={{ width: 'min(220px,100%)', '@media (max-width:600px)': { width: '100%' } }} />
-          </Box>
-        </ToolbarBox>
-        <ResponsiveTable sx={{ mx: { xs: '-14px', md: '-18px' } }}>
-          <Table sx={tableSx}>
-            <TableHead>
-              <TableRow>
-                <TableCell>事件</TableCell><TableCell>故障位置</TableCell><TableCell>类型</TableCell><TableCell>触发原因</TableCell>
-                <TableCell>状态</TableCell><TableCell>开始时间</TableCell><TableCell>持续时间</TableCell><TableCell sx={{ width: 130 }}>操作</TableCell>
-              </TableRow>
-            </TableHead>
-            <TableBody>
-              {pagedEvents.map((ev) => (
-                <TableRow hover key={ev.id}>
-                  <TableCell sx={{ fontFamily: mono, fontSize: 12.5, whiteSpace: 'nowrap', color: palette.text2 }}>#{ev.id}</TableCell>
-                  <TableCell sx={{ fontWeight: 600, minWidth: 180 }}>{ev.headline}</TableCell>
-                  <TableCell sx={{ color: palette.text2, whiteSpace: 'nowrap' }}>{eventKind(ev)}</TableCell>
-                  <TableCell title={(ev.lines || []).join('\n')}>{eventReason(ev)}</TableCell>
-                  <TableCell>
-                    <Box sx={{ display: 'inline-flex', alignItems: 'center', gap: 0.5, flexWrap: 'wrap' }}>
-                      {ev.open ? <Badge tone={ev.severity === 'warning' ? 'yellow' : 'red'} dot>未恢复</Badge> : <Badge tone="gray">已恢复</Badge>}
-                      {ev.open && ev.links > 1 && <Box component="span" sx={{ ...muted, fontSize: 12 }}>{ev.recovered} / {ev.links}</Box>}
-                      {ev.acked && <Badge tone="indigo" title={`${ev.ack_by || ''} ${ev.ack_reason || ''}`.trim()}>已确认</Badge>}
-                    </Box>
-                  </TableCell>
-                  <TableCell sx={{ whiteSpace: 'nowrap', color: palette.text2, fontVariantNumeric: 'tabular-nums' }}>{ev.opened}</TableCell>
-                  <TableCell title={ev.closed ? `恢复于 ${ev.closed}` : ''} sx={{ whiteSpace: 'nowrap', fontVariantNumeric: 'tabular-nums' }}>{durationText(ev)}</TableCell>
-                  <TableCell sx={{ whiteSpace: 'nowrap' }}>
-                    <Link component="button" underline="none" onClick={() => setEventOpen(ev)}
-                      sx={{ fontSize: 13.5, color: palette.primary, mr: 1.25 }}>查看</Link>
-                    <Link component="button" underline="none" onClick={() => replayInMatrix(ev)}
-                      sx={{ fontSize: 12.5, color: palette.text2, mr: 1.25, '&:hover': { color: palette.primary } }}>矩阵回溯</Link>
-                    {isAdmin && ev.open && !ev.acked && (
-                      <Button variant="outlined" size="small" sx={btnSm} onClick={() => openEventAck(ev)}>确认</Button>
-                    )}
-                  </TableCell>
-                </TableRow>
-              ))}
-            </TableBody>
-          </Table>
-          {events.length === 0 && !loading && (
-            <EmptyState>该时间范围内没有报警事件。链路级的历史记录在「链路明细」里。</EmptyState>
           )}
+        </Card>
+      ) : (
+        <Card className="overflow-hidden">
+          <div className={cn(ROW, 'h-[38px] border-b border-line text-xs text-muted max-[800px]:hidden')}>
+            <span>事件</span><span>故障位置</span><span>类型</span><span>触发原因</span><span>状态</span><span className="text-right">持续时间</span>
+          </div>
+          {pagedEvents.map((ev) => (
+            <button key={ev.id} type="button" onClick={() => setEventOpen(ev)} title={`开始于 ${ev.opened}${ev.closed ? `，恢复于 ${ev.closed}` : ''}`}
+              className={cn(ROW, 'min-h-[54px] border-b border-line py-2 text-left text-[13px] outline-none last:border-0 hover:bg-accent/60 focus-visible:bg-accent max-[800px]:py-3')}>
+              <span className="whitespace-nowrap font-mono text-xs text-secondary">#{ev.id}</span>
+              <span className="min-w-0 break-words font-mono font-semibold max-[800px]:order-first max-[800px]:col-span-2">{ev.headline}</span>
+              <span className="text-secondary">{eventKind(ev)}</span>
+              <span className="line-clamp-2 min-w-0 max-[800px]:col-span-2" title={(ev.lines || []).join('\n')}>{eventReason(ev)}</span>
+              <span className="flex flex-wrap items-center gap-1">
+                <Tag tone={!ev.open ? 'neutral' : ev.severity === 'warning' ? 'warn' : 'bad'}><Dot tone={!ev.open ? 'ok' : ev.severity === 'warning' ? 'warn' : 'bad'} />{ev.open ? '处理中' : '已恢复'}</Tag>
+                {ev.open && ev.links > 1 && <span className="text-xs text-muted">{ev.recovered} / {ev.links}</span>}
+                {ev.acked && <Tag title={`${ev.ack_by || ''} ${ev.ack_reason || ''}`.trim()}>已确认</Tag>}
+              </span>
+              <span className="whitespace-nowrap text-right font-mono text-xs tabular-nums">{durationText(ev)}</span>
+            </button>
+          ))}
+          {eventView.length === 0 && !loading && <EmptyState>{events.length === 0 ? '该时间范围内没有报警事件' : '没有匹配的事件'}</EmptyState>}
           <Pager page={evPage} total={eventView.length} onPage={setEvPage} />
-        </ResponsiveTable>
-      </Panel>
+        </Card>
+      )}
 
       {linksVisible && (
         <Panel
@@ -701,7 +677,7 @@ export default function Alerts({ user, config: cfg, isAdmin }) {
               {eventOpen.headline}
             </Box>
             <Box sx={{ display: 'flex', alignItems: 'center', gap: 1.5, mb: 2, flexWrap: 'wrap' }}>
-              {eventOpen.open ? <Badge tone="red" dot>未恢复</Badge> : <Badge tone="green">已恢复</Badge>}
+              {eventOpen.open ? <Badge tone="red" dot>处理中</Badge> : <Badge tone="green">已恢复</Badge>}
               {eventOpen.acked && (
                 <Badge tone="indigo">
                   已确认{eventOpen.ack_by ? ` (${eventOpen.ack_by})` : ''}{eventOpen.ack_until ? ` · 停止催办至 ${eventOpen.ack_until}` : ''}

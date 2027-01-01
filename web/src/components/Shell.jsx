@@ -1,4 +1,4 @@
-import { createContext, useContext, useEffect, useState } from 'react';
+import { createContext, useContext, useEffect, useMemo, useState } from 'react';
 import { createPortal } from 'react-dom';
 import {
   Button, Dialog, DialogActions, DialogContent, DialogTitle, Drawer, IconButton, Stack, TextField, Box, Tooltip, useMediaQuery,
@@ -10,10 +10,10 @@ import { useToast } from './Feedback';
 import CommandPalette from './CommandPalette';
 import ZenlenetMark from './ZenlenetMark';
 import { Button as UiButton } from './shadcn/button';
-import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from './shadcn/dropdown-menu';
+import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuLabel, DropdownMenuTrigger } from './shadcn/dropdown-menu';
 import { Dot, Kbd, Tag } from './shadcn/primitives';
 import { cn } from '../lib/utils';
-import { getJSON, loadPref, postForm, savePref } from '../api';
+import { getJSON, loadPref, postForm, savePref, sourceNodes } from '../api';
 import { palette } from '../theme';
 
 export const NAV = [
@@ -83,7 +83,7 @@ function PasswordDialog({ open, onClose }) {
   );
 }
 
-function UserMenu({ user, collapsed, onPassword }) {
+function UserMenu({ user, cfg, collapsed, onPassword }) {
   const logout = () => {
     fetch('/api/logout.json', { credentials: 'same-origin' }).finally(() => { window.location.href = '/login.html'; });
   };
@@ -105,6 +105,11 @@ function UserMenu({ user, collapsed, onPassword }) {
         </button>
       </DropdownMenuTrigger>
       <DropdownMenuContent side="top" align="start">
+        <DropdownMenuLabel>
+          当前节点 {cfg.Name}（{cfg.Addr}）
+          {cfg.Mode && cfg.Mode.Type === 'cloud' && <span className="block">配置最后同步 {cfg.Mode.LastSuccTime || '-'}</span>}
+          <span className="block">ZENLENET PingMesh · Apache-2.0</span>
+        </DropdownMenuLabel>
         <DropdownMenuItem onSelect={onPassword}><KeyRound />修改密码</DropdownMenuItem>
         <DropdownMenuItem onSelect={logout} className="text-danger"><LogOut />退出登录</DropdownMenuItem>
       </DropdownMenuContent>
@@ -122,7 +127,7 @@ function Sidebar({ page, items, cfg, user, badCount, collapsed = false, onLink, 
         {brand.Logo
           ? <img src={brand.Logo} alt="" className="size-7 shrink-0 rounded-md" />
           : <span className="shrink-0 text-primary"><ZenlenetMark width={collapsed ? 32 : 30} /></span>}
-        {!collapsed && <span className="min-w-0 truncate text-[13px] font-semibold">{name} <span className="font-normal text-muted">PingMesh</span></span>}
+        {!collapsed && <span className="min-w-0 text-sm leading-tight"><span className="block truncate font-semibold">{name}</span><span className="block text-secondary">PingMesh</span></span>}
       </div>
       <button type="button" onClick={onSearch} aria-label="搜索或跳转"
         className={cn('mb-1 flex h-8 items-center gap-2 rounded-[7px] border border-border bg-card px-2 text-[13px] text-muted shadow-card outline-none hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary/40', collapsed && 'justify-center')}>
@@ -150,7 +155,7 @@ function Sidebar({ page, items, cfg, user, badCount, collapsed = false, onLink, 
         )))}
       </nav>
       <div className="border-t border-border pt-2">
-        <UserMenu user={user} collapsed={collapsed} onPassword={onPassword} />
+        <UserMenu user={user} cfg={cfg} collapsed={collapsed} onPassword={onPassword} />
         <div className={cn('flex items-center px-2 text-[11px] text-muted', collapsed ? 'justify-center' : 'justify-between')}>
           {!collapsed && <span>v{cfg.Ver}</span>}
           {onToggle && (
@@ -173,11 +178,12 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
   const [collapsed, setCollapsed] = useState(() => loadPref('sp-nav-collapsed', false) === true);
   const [health, setHealth] = useState(null);
   const isAdmin = user.role === 'admin';
+  // 矩阵和拓扑在宽屏上占满一屏, 不随页面滚动
+  const bleed = !compact && (page === 'pingmesh' || page === 'topology');
   const rail = !compact && collapsed;
   const toggleRail = () => setCollapsed((c) => { savePref('sp-nav-collapsed', !c); return !c; });
   const hideMapping = config.Base && config.Base.Chinamap === 0;
   const items = NAV.filter((n) => (isAdmin || !n.admin) && !(hideMapping && n.id === 'mapping'));
-  const syncTime = config.Mode && config.Mode.Type === 'cloud' ? `云端配置 · 最后同步 ${config.Mode.LastSuccTime || '-'}` : '';
 
   // 全局健康状态: 每 30 秒轻量拉取全网诊断快照（页面切后台时暂停）
   useEffect(() => {
@@ -205,6 +211,8 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
   }, []);
 
   const healthBad = !!health && (health.bad_cells > 0 || (health.unreachable_probes || []).length > 0);
+  const total = useMemo(() => sourceNodes(config).length, [config]);
+  const online = health ? Math.max(0, total - (health.unreachable_probes || []).length) : total;
   const healthCount = health ? ((health.suspects || []).length || health.bad_cells || (health.unreachable_probes || []).length) : 0;
   const healthTip = healthBad
     ? `${health.headline || '检测到网络异常'}（异常链路 ${health.bad_cells}/${health.total_cells}）· 点击进入矩阵定位`
@@ -235,26 +243,23 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
         <div className="flex min-w-0 flex-1 flex-col">
           <header className="sticky top-0 z-[1100] border-b border-border bg-card pt-[env(safe-area-inset-top)]">
             <div className="flex min-h-[50px] items-center gap-3 pl-[max(20px,env(safe-area-inset-left))] pr-[max(20px,env(safe-area-inset-right))] max-[900px]:gap-1.5 max-[900px]:px-3">
-              {compact && <UiButton variant="ghost" size="icon" className="size-9" onClick={() => setNavOpen(true)} aria-label="菜单"><MenuIcon /></UiButton>}
-              <h1 className="truncate text-sm font-semibold">{title}</h1>
-              {health && (
+              {compact && <span className="mr-1 shrink-0 text-primary"><ZenlenetMark width={32} /></span>}
+              <h1 className="truncate text-sm font-semibold max-[900px]:text-base">{!compact && <span className="font-normal text-muted">全球骨干 / </span>}{compact && page === 'index' ? 'PingMesh' : title}</h1>
+              {health && !(compact && page === 'index') && (
                 <button type="button" title={healthTip} aria-label="全网健康状态" onClick={() => onRoute('/pingmesh.html')}
                   className="rounded-[5px] outline-none focus-visible:ring-2 focus-visible:ring-primary/40">
-                  <Tag tone={healthBad ? 'bad' : 'ok'} className="py-1"><Dot tone={healthBad ? 'bad' : 'ok'} />{healthBad ? `${healthCount} 处故障` : '全网正常'}</Tag>
+                  <Tag tone={online < total ? 'bad' : 'ok'} className="py-1"><Dot tone={online < total ? 'bad' : 'ok'} />{online} / {total} 在线</Tag>
                 </button>
               )}
-              {!compact && syncTime && <span className="truncate text-xs text-muted">{syncTime}</span>}
               <div ref={setSlot} className="ml-auto flex min-w-0 items-center justify-end gap-2" />
               {compact && <UiButton variant="ghost" size="icon" className="size-9" onClick={() => setCmdOpen(true)} aria-label="搜索或跳转"><Search /></UiButton>}
+              {compact && <UiButton variant="ghost" size="icon" className="size-9" onClick={() => setNavOpen(true)} aria-label="菜单"><MenuIcon /></UiButton>}
             </div>
           </header>
-          <main className="min-w-0 flex-1 bg-background pb-5 pl-[max(20px,env(safe-area-inset-left))] pr-[max(20px,env(safe-area-inset-right))] pt-[18px] max-[900px]:px-3 max-[900px]:pt-3.5">
+          <main className={cn('min-w-0 flex-1 bg-background', bleed ? 'h-[calc(100dvh-51px)] flex-none'
+            : 'pb-5 pl-[max(20px,env(safe-area-inset-left))] pr-[max(20px,env(safe-area-inset-right))] pt-[18px] max-[900px]:px-3 max-[900px]:pb-[calc(76px+env(safe-area-inset-bottom))] max-[900px]:pt-3.5')}>
             {children}
           </main>
-          <footer className={cn('flex flex-wrap justify-between gap-x-4 gap-y-1 px-5 pb-4 text-xs text-muted max-[900px]:px-3', compact && 'pb-[calc(76px+env(safe-area-inset-bottom))]')}>
-            <span>&copy; 2026 ZENLENET PingMesh · Apache-2.0</span>
-            <span>当前节点: {config.Name} ({config.Addr})</span>
-          </footer>
         </div>
         {compact && (
           <nav aria-label="主导航" className="fixed inset-x-0 bottom-0 z-[1100] grid grid-cols-4 border-t border-border bg-card pb-[env(safe-area-inset-bottom)]">
@@ -268,7 +273,7 @@ export default function Shell({ page, title, user, config, onRoute, children }) 
           </nav>
         )}
       </div>
-      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} config={config} pages={items.filter((n) => n.id)} onRoute={onRoute} />
+      <CommandPalette open={cmdOpen} onOpenChange={setCmdOpen} config={config} isAdmin={isAdmin} pages={items.filter((n) => n.id)} onRoute={onRoute} />
       <PasswordDialog open={pwOpen} onClose={() => setPwOpen(false)} />
     </SlotCtx.Provider>
   );

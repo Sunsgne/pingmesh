@@ -34,7 +34,7 @@ export function CommandGroup(props) {
   return <Cmdk.Group className="[&_[cmdk-group-heading]]:px-2.5 [&_[cmdk-group-heading]]:pb-1 [&_[cmdk-group-heading]]:pt-2.5 [&_[cmdk-group-heading]]:text-[11px] [&_[cmdk-group-heading]]:text-muted" {...props} />;
 }
 export function CommandItem({ className, ...props }) {
-  return <Cmdk.Item className={cn('flex h-[38px] cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 text-[13px] data-[selected=true]:bg-accent [&_svg]:size-4 [&_svg]:text-secondary', className)} {...props} />;
+  return <Cmdk.Item className={cn('group flex h-[38px] cursor-pointer items-center gap-2.5 rounded-[7px] px-2.5 text-[13px] data-[selected=true]:bg-accent [&_svg]:size-4 [&_svg]:text-secondary', className)} {...props} />;
 }
 export function CommandEmpty(props) {
   return <Cmdk.Empty className="py-8 text-center text-[13px] text-muted" {...props} />;

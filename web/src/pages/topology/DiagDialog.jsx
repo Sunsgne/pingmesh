@@ -52,7 +52,7 @@ function RangeSection({ rng, rule }) {
   );
 }
 
-function DiagBody({ d }) {
+export function DiagBody({ d }) {
   const r = d.rule || {};
   const rows = [
     ['规则阈值', '延迟 ≥ ' + r.Thdavgdelay + 'ms 或 丢包率 ≥ ' + r.Thdloss + '%' + (r.Thdjitter ? ' 或 抖动 ≥ ' + r.Thdjitter + 'ms' : '')],
@@ -107,7 +107,7 @@ function DiagBody({ d }) {
 }
 
 /** 告警判定诊断: diag = { from, to, fromName, toName } 打开, null 关闭 */
-export default function DiagDialog({ diag, range, selfAddr, port, onClose }) {
+export default function DiagDialog({ diag, range, selfAddr, port, onClose, container }) {
   const [res, setRes] = useState(null);
 
   useEffect(() => {
@@ -132,7 +132,7 @@ export default function DiagDialog({ diag, range, selfAddr, port, onClose }) {
   }, [diag, range?.start, range?.end, selfAddr, port]);
 
   return (
-    <Dialog open={!!diag} onClose={onClose} fullWidth maxWidth={false} PaperProps={{ sx: { maxWidth: 580 } }}>
+    <Dialog container={container} open={!!diag} onClose={onClose} fullWidth maxWidth={false} PaperProps={{ sx: { maxWidth: 580 } }}>
       <DialogTitle sx={{ display: 'flex', alignItems: 'center', borderBottom: `1px solid ${palette.border}`, py: 2, px: 2.5 }}>
         <Box component="span" sx={{ flex: 1, minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
           {diag ? '告警判定诊断: ' + diag.fromName + ' → ' + diag.toName : '告警判定诊断'}
