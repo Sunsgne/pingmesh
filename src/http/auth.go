@@ -2,6 +2,7 @@ package http
 
 import (
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"net/http"
 	"strconv"
@@ -85,6 +86,12 @@ func loginRecordSuccess(ip string) {
 	loginFailsMu.Unlock()
 }
 
+// sessionKey 会话在内存和数据库里只保存令牌摘要, 拿到数据库文件也无法还原出可用的登录 Cookie
+func sessionKey(token string) string {
+	sum := sha256.Sum256([]byte(token))
+	return "h1:" + hex.EncodeToString(sum[:])
+}
+
 func newToken() string {
 	b := make([]byte, 32)
 	if _, err := rand.Read(b); err != nil {
@@ -107,6 +114,7 @@ func loadPersistedSessions() {
 	}
 	defer rows.Close()
 	loaded := 0
+	legacy := map[string]string{} // 旧版明文令牌 -> 摘要
 	sessionsLock.Lock()
 	for rows.Next() {
 		var tok, user, role, expStr string
@@ -117,34 +125,46 @@ func loadPersistedSessions() {
 		if err != nil || !exp.After(now) {
 			continue
 		}
+		if !strings.HasPrefix(tok, "h1:") {
+			legacy[tok] = sessionKey(tok)
+			tok = legacy[tok]
+		}
 		sessions[tok] = &Session{Username: user, Role: role, Expire: exp}
 		loaded++
 	}
 	sessionsLock.Unlock()
+	rows.Close()
+	if len(legacy) > 0 {
+		g.DLock.Lock()
+		for raw, key := range legacy {
+			g.Db.Exec(`UPDATE OR REPLACE sessions SET token = ? WHERE token = ?`, key, raw)
+		}
+		g.DLock.Unlock()
+	}
 	if loaded > 0 {
 		seelog.Info("[func:loadPersistedSessions] restored ", loaded, " active sessions")
 	}
 }
 
-func persistSession(token string, s *Session) {
+func persistSession(key string, s *Session) {
 	if g.Db == nil || s == nil {
 		return
 	}
 	g.DLock.Lock()
 	_, err := g.Db.Exec(`INSERT OR REPLACE INTO sessions(token, username, role, expire) VALUES(?,?,?,?)`,
-		token, s.Username, s.Role, s.Expire.Format("2006-01-02 15:04:05"))
+		key, s.Username, s.Role, s.Expire.Format("2006-01-02 15:04:05"))
 	g.DLock.Unlock()
 	if err != nil {
 		seelog.Error("[func:persistSession] ", err)
 	}
 }
 
-func deletePersistedSession(token string) {
-	if g.Db == nil || token == "" {
+func deletePersistedSession(key string) {
+	if g.Db == nil || key == "" {
 		return
 	}
 	g.DLock.Lock()
-	g.Db.Exec(`DELETE FROM sessions WHERE token = ?`, token)
+	g.Db.Exec(`DELETE FROM sessions WHERE token = ?`, key)
 	g.DLock.Unlock()
 }
 
@@ -191,14 +211,15 @@ func GetSession(r *http.Request) *Session {
 	if err != nil || c.Value == "" {
 		return nil
 	}
+	key := sessionKey(c.Value)
 	sessionsLock.Lock()
 	defer sessionsLock.Unlock()
-	s, ok := sessions[c.Value]
+	s, ok := sessions[key]
 	if !ok {
 		return nil
 	}
 	if time.Now().After(s.Expire) {
-		delete(sessions, c.Value)
+		delete(sessions, key)
 		return nil
 	}
 	// 角色以数据库为准, 防止降权后旧会话仍是管理员
@@ -206,7 +227,7 @@ func GetSession(r *http.Request) *Session {
 		s.Role = u.Role
 	} else {
 		// 用户已删除
-		delete(sessions, c.Value)
+		delete(sessions, key)
 		return nil
 	}
 	return s
@@ -314,8 +335,8 @@ func configAuthRoutes() {
 		}
 		RenderJson(w, map[string]interface{}{
 			// 不再公开默认口令是否仍有效: 等于告诉匿名访问者能否用 admin/admin123 登录
-			"defaultcreds": false,
-			"brand":        g.Cfg.Brand,
+			"defaultcreds":    false,
+			"brand":           g.Cfg.Brand,
 			"microsoft_oauth": msOAuth,
 		})
 	})
@@ -356,9 +377,10 @@ func configAuthRoutes() {
 	http.HandleFunc("/api/logout.json", func(w http.ResponseWriter, r *http.Request) {
 		if c, err := r.Cookie(sessionCookie); err == nil {
 			sessionsLock.Lock()
-			delete(sessions, c.Value)
+			key := sessionKey(c.Value)
+			delete(sessions, key)
 			sessionsLock.Unlock()
-			deletePersistedSession(c.Value)
+			deletePersistedSession(key)
 		}
 		http.SetCookie(w, &http.Cookie{Name: sessionCookie, Value: "", Path: "/", MaxAge: -1})
 		renderOk(w, nil)

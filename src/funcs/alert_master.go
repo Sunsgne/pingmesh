@@ -92,7 +92,7 @@ func probeHTTPErrorReason(resp *http.Response, err error) string {
 		if errors.As(err, &ne) && ne.Timeout() {
 			return "HTTP 采集超时（网络抖动或节点响应阻塞）"
 		}
-		msg := err.Error()
+		msg := g.RedactURLError(err).Error()
 		if strings.Contains(msg, "connection refused") {
 			return "HTTP 端口拒绝连接（探针进程可能已停止）"
 		}
@@ -104,8 +104,13 @@ func probeHTTPErrorReason(resp *http.Response, err error) string {
 	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
 		if resp.Header.Get("X-PingMesh-Auth-Reason") == "clock_skew" {
 			skew := resp.Header.Get("X-PingMesh-Clock-Skew")
-			if skew != "" {
-				return fmt.Sprintf("对端时钟偏差 %ss 导致签名校验失败（请检查 NTP/VMware 校时）", skew)
+			// 头里是「主节点时间 - 探针时间」, 换成运维关心的探针快慢
+			if sec, err := strconv.ParseInt(skew, 10, 64); err == nil && sec != 0 {
+				dir := "慢"
+				if sec < 0 {
+					dir, sec = "快", -sec
+				}
+				return fmt.Sprintf("对端时钟偏差：比主节点%s %d 秒，导致签名校验失败（请检查 NTP/VMware 校时）", dir, sec)
 			}
 			return "对端时钟偏差超出 ±300s 导致签名校验失败（请检查 NTP/VMware 校时）"
 		}
@@ -116,7 +121,7 @@ func probeHTTPErrorReason(resp *http.Response, err error) string {
 
 func fetchAlertHealth(endpoint string, timeout time.Duration) (AlertHealthSnapshot, bool, string) {
 	snap := AlertHealthSnapshot{Links: map[string]AlertLinkHealth{}}
-	client := g.NewHTTPClient(timeout)
+	client := g.NewPeerClient(timeout)
 	pwd := g.GetPassword()
 	// 优先新接口; 仅在旧 Agent 返回 404 时回退到 topology.json
 	url := "http://" + endpoint + "/api/alerthealth.json"

@@ -241,6 +241,11 @@ func configOpsRoutes() {
 		if g.Cfg.Base == nil {
 			g.Cfg.Base = map[string]int{}
 		}
+		oldVal, hadVal := g.Cfg.Base["Alertenabled"]
+		oldMode := make(map[string]string, len(g.Cfg.Mode))
+		for k, v := range g.Cfg.Mode {
+			oldMode[k] = v
+		}
 		if enable {
 			g.Cfg.Base["Alertenabled"] = 1
 		} else {
@@ -249,6 +254,15 @@ func configOpsRoutes() {
 		g.BumpEpochInPlace(&g.Cfg)
 		g.CfgLock.Unlock()
 		if err := g.SaveConfig(); err != nil {
+			// 没存下来就恢复原状, 避免本机已暂停通知而页面和其他节点仍显示开启
+			g.CfgLock.Lock()
+			if hadVal {
+				g.Cfg.Base["Alertenabled"] = oldVal
+			} else {
+				delete(g.Cfg.Base, "Alertenabled")
+			}
+			g.Cfg.Mode = oldMode
+			g.CfgLock.Unlock()
 			renderErr(w, "保存配置失败: "+err.Error())
 			return
 		}

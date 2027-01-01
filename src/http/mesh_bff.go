@@ -94,7 +94,7 @@ func fetchPeerJSON(ctx context.Context, rawURL string, timeout time.Duration, ou
 	if err != nil {
 		return err
 	}
-	client := g.NewHTTPClient(timeout)
+	client := g.NewPeerClient(timeout)
 	resp, err := client.Do(req)
 	if err != nil {
 		return err
@@ -557,35 +557,6 @@ func configMeshBFFRoutes() {
 				}
 				return res
 			}
-			localAlerts := func() []map[string]interface{} {
-				var res []map[string]interface{}
-				if g.Db == nil {
-					return res
-				}
-				rows, err := g.Db.QueryContext(ctx, `SELECT id, logtime, targetip, targetname, ifnull(tracert,''), ifnull(fromip,''), ifnull(fromname,''), ifnull(alerttype,''), ifnull(reason,''), ifnull(tag,''), ifnull(avgdelay,0), ifnull(loss,0), ifnull(jitter,0), ifnull(ack,0), ifnull(acktime,''), ifnull(ackby,''), ifnull(ackreason,'') FROM alertlog WHERE logtime >= ? AND logtime <= ? ORDER BY logtime DESC LIMIT 300`, startStr[:minLen(len(startStr), 16)], endStr[:minLen(len(endStr), 16)])
-				if err != nil {
-					return res
-				}
-				defer rows.Close()
-				for rows.Next() {
-					var id, ack int
-					var logtime, tip, tname, tr, fip, fname, atype, reason, tag, ackt, ackb, ackr string
-					var avg, loss, jit float64
-					if rows.Scan(&id, &logtime, &tip, &tname, &tr, &fip, &fname, &atype, &reason, &tag, &avg, &loss, &jit, &ack, &ackt, &ackb, &ackr) == nil {
-						if fip == "" {
-							fip = selfAddr
-						}
-						res = append(res, map[string]interface{}{
-							"Id": id, "Logtime": logtime, "Targetip": tip, "Targetname": tname, "Tracert": tr,
-							"Fromip": fip, "Fromname": fname, "AlertType": atype, "Reason": reason,
-							"Tag": tag, "AvgDelay": avg, "Loss": loss, "Jitter": jit,
-							"Ack": ack, "Acktime": ackt, "Ackby": ackb, "Ackreason": ackr,
-						})
-					}
-				}
-				return res
-			}
-
 			// 若本机不是主节点且配置了主节点，从主节点拉取权威事件与全局屏蔽
 			if !g.IsActingMaster() {
 				if masterEp := g.MasterEndpoint(); masterEp != "" && !g.IsSelfEndpoint(masterEp) {
@@ -625,11 +596,12 @@ func configMeshBFFRoutes() {
 						allMutes = append(allMutes, it)
 					}
 					if includeDetails {
-						for _, it := range localAlerts() {
+						var local []map[string]interface{}
+						if raw, err := json.Marshal(localAlertRows(ctx, startStr, endStr, 500)); err == nil {
+							_ = json.Unmarshal(raw, &local)
+						}
+						for _, it := range local {
 							it["_agent"] = m.Addr
-							if fn, _ := it["Fromname"].(string); fn == "" {
-								it["Fromname"] = m.Name
-							}
 							allDetails = append(allDetails, it)
 						}
 					}

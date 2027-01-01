@@ -76,7 +76,7 @@ func TestWriteMetricsFormatAndContent(t *testing.T) {
 		"pingmesh_probe_engine_active 1",
 		"pingmesh_probe_targets 1",
 		`pingmesh_probe_delay_ms{target="10.100.1.9",name="TYO"} 68.5`,
-		`pingmesh_probe_min_delay_ms{target="10.100.1.5",name="EXT"} 0`,
+		`pingmesh_probe_loss_ratio{target="10.100.1.5",name="EXT"} 1`,
 		`pingmesh_probe_loss_ratio{target="10.100.1.9",name="TYO"} 0.025`,
 		`pingmesh_probe_sent_packets{target="10.100.1.9",name="TYO"} 120`,
 		`pingmesh_probe_recv_packets{target="10.100.1.9",name="TYO"} 117`,
@@ -87,6 +87,10 @@ func TestWriteMetricsFormatAndContent(t *testing.T) {
 		if !strings.Contains(out, want) {
 			t.Errorf("metrics output missing %q", want)
 		}
+	}
+
+	if strings.Contains(out, `delay_ms{target="10.100.1.5"`) {
+		t.Error("a target with 100% loss must not report a latency sample")
 	}
 
 	// 验证 Prometheus 文本规范: 所有样本行格式合法, 且同一指标族必须连续输出(不可交错)
@@ -117,23 +121,23 @@ func TestWriteMetricsFormatAndContent(t *testing.T) {
 	}
 }
 
-func TestMetricsHTTPHandler(t *testing.T) {
-	mux := http.NewServeMux()
-	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		var b strings.Builder
-		writeMetrics(&b)
-		_, _ = w.Write([]byte(b.String()))
-	})
-	rec := httptest.NewRecorder()
-	mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/metrics", nil))
-	if rec.Code != http.StatusOK {
-		t.Fatalf("status = %d, want 200", rec.Code)
+func TestMetricsVisibility(t *testing.T) {
+	get := func(proxied bool) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodGet, "/metrics", nil)
+		if proxied {
+			req.RemoteAddr = "127.0.0.1:5000"
+			req.Header.Set("X-Real-IP", "203.0.113.9")
+			req.Header.Set("X-Forwarded-For", "203.0.113.9")
+		}
+		rec := httptest.NewRecorder()
+		metricsHandler(rec, req)
+		return rec
 	}
-	if ct := rec.Header().Get("Content-Type"); !strings.Contains(ct, "text/plain") {
-		t.Fatalf("unexpected Content-Type: %q", ct)
+	rec := get(false)
+	if rec.Code != http.StatusOK || !strings.Contains(rec.Header().Get("Content-Type"), "text/plain") || !strings.Contains(rec.Body.String(), "pingmesh_up 1") {
+		t.Fatalf("direct scrape failed: %d %q", rec.Code, rec.Header().Get("Content-Type"))
 	}
-	if !strings.Contains(rec.Body.String(), "pingmesh_up 1") {
-		t.Fatalf("response missing pingmesh_up")
+	if rec := get(true); rec.Code != http.StatusNotFound || strings.Contains(rec.Body.String(), "pingmesh") {
+		t.Fatalf("anonymous request through the public proxy must not see metrics: %d", rec.Code)
 	}
 }
