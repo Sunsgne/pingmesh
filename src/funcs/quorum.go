@@ -16,8 +16,8 @@ import (
 //   - 每 5 秒执行一次 QuorumTick(), 领导者通过 /api/cluster/heartbeat.json 向全体投票节点续约(租约 15 秒);
 //   - 失去法定多数(>= floor(N/2)+1)时租约过期即主动退位, 根除分区脑裂;
 //   - 备选节点在租约过期后按优先级错峰发起 /api/cluster/vote.json 拉票, 赢得法定多数后晋升为唯一代理主节点;
-//   - 滚动升级兼容: 仅当"可达节点明确返回 404(旧版二进制)"且 acks+legacy404 >= quorum 时视为升级过渡期,
-//     网络不可达(超时/连接拒绝)永远不会触发 legacy 回退, 从而在全量升级后 100% 强制法定多数。
+//   - 只有明确投出的票和心跳确认才计入多数; 不支持选主接口的旧版节点(404)不计票, 否则两个互不可达的
+//     候选者会各自把同一批旧节点算成支持者。从旧版整体升级期间可用 PINGMESH_ELECTION_MODE=legacy 过渡。
 
 const (
 	quorumTickInterval = 5 * time.Second
@@ -69,31 +69,40 @@ type rpcOutcome int
 
 const (
 	rpcOK rpcOutcome = iota
-	rpcLegacy404
 	rpcUnreachable
 )
+
+// 曾返回过有效报文签名的节点: 此后缺签名的响应一律视为被篡改
+var signedPeers sync.Map
 
 func postClusterJSON(endpoint, path string, reqBody interface{}, respBody interface{}, timeout time.Duration) rpcOutcome {
 	raw, err := json.Marshal(reqBody)
 	if err != nil {
 		return rpcUnreachable
 	}
-	u := g.SignURL("http://"+endpoint+path, g.GetPassword())
-	client := g.NewHTTPClient(timeout)
+	u, nonce := g.SignURLWithBody("http://"+endpoint+path, g.GetPassword(), raw)
+	client := g.NewPeerClient(timeout)
 	resp, err := client.Post(u, "application/json", bytes.NewReader(raw))
 	if err != nil {
 		return rpcUnreachable
 	}
 	defer resp.Body.Close()
 	body, _ := io.ReadAll(io.LimitReader(resp.Body, 1<<16))
-	if resp.StatusCode == http.StatusNotFound {
-		return rpcLegacy404
-	}
 	if resp.StatusCode != http.StatusOK {
 		return rpcUnreachable
 	}
+	if sign := resp.Header.Get(g.BodySignHeader); sign != "" {
+		if !g.VerifyResponseBody(path, nonce, sign, body) {
+			seelog.Warnf("[quorum] response signature mismatch from %s%s, ignored", endpoint, path)
+			return rpcUnreachable
+		}
+		signedPeers.Store(endpoint, true)
+	} else if _, ok := signedPeers.Load(endpoint); ok {
+		seelog.Warnf("[quorum] unsigned response from %s%s, ignored", endpoint, path)
+		return rpcUnreachable
+	}
 	if err := json.Unmarshal(body, respBody); err != nil {
-		return rpcLegacy404
+		return rpcUnreachable
 	}
 	return rpcOK
 }
@@ -133,7 +142,8 @@ func QuorumTick() {
 
 	// 情况 1: 本节点当前是代理主节点 → 向全体投票节点发送租约心跳
 	if g.IsActingMaster() {
-		acks, legacy404, higherTerm, higherLeader := broadcastHeartbeat(others, st.Term, selfEp, g.LocalVersion().Epoch)
+		sentAt := time.Now()
+		acks, higherTerm, higherLeader := broadcastHeartbeat(others, st.Term, selfEp, g.LocalVersion().Epoch)
 		if higherTerm > st.Term {
 			seelog.Infof("[quorum] discovered higher term %d (leader=%s), stepping down from term %d", higherTerm, higherLeader, st.Term)
 			quorumLeaseMiss = 0
@@ -143,14 +153,7 @@ func QuorumTick() {
 		}
 		if acks >= quorum {
 			quorumLeaseMiss = 0
-			g.RenewLeaderLease(st.Term, quorumLeaseDur, quorum, acks)
-			return
-		}
-		// 滚动升级过渡兼容: 可达旧版节点返回 404, 与新版 acks 合计达到法定多数
-		if legacy404 > 0 && acks+legacy404 >= quorum {
-			quorumLeaseMiss = 0
-			g.RenewLeaderLease(st.Term, quorumLeaseDur, quorum, acks+legacy404)
-			g.SetElectionMeta("legacy", quorum, acks+legacy404)
+			g.RenewLeaderLease(st.Term, sentAt.Add(quorumLeaseDur), quorum, acks)
 			return
 		}
 		// 未达法定多数(发生网络分区或过半数节点失联): 租约到期即退位
@@ -195,7 +198,7 @@ func QuorumTick() {
 	// 先行 Pre-Vote(Raft §9.6): 在不递增持久化 Term 的前提下探测是否能拿到法定多数,
 	// 防止被隔离的少数派候选无限抬高 Term 并在分区恢复后迫使健康领导者退位。
 	nextTerm := st.Term + 1
-	preVotes, preLegacy404, preHigherTerm, preLeader := requestVotes(others, nextTerm, selfEp, g.LocalVersion().Epoch, true)
+	preVotes, preHigherTerm, preLeader := requestVotes(others, nextTerm, selfEp, g.LocalVersion().Epoch, true)
 	if preHigherTerm > st.Term {
 		g.StepDownQuorum(preHigherTerm, preLeader)
 		g.SetElectionMeta("quorum", quorum, preVotes)
@@ -207,25 +210,6 @@ func QuorumTick() {
 		return
 	}
 	if preVotes < quorum {
-		// 滚动升级过渡兼容: 可达旧版 404 节点合计达到法定多数时继续走旧兼容分支
-		if preLegacy404 > 0 && preVotes+preLegacy404 >= quorum {
-			higherAlive := false
-			for i := 0; i < prio; i++ {
-				if _, ok := probeClusterInfo(candidates[i], 2*time.Second); ok {
-					higherAlive = true
-					break
-				}
-			}
-			if !higherAlive {
-				newTerm := g.BeginElectionTerm(selfEp)
-				if g.BecomeQuorumLeader(newTerm, selfEp, quorumLeaseDur, quorum, preVotes+preLegacy404) {
-					g.SetElectionMeta("legacy", quorum, preVotes+preLegacy404)
-					seelog.Infof("[quorum] elected acting master in rolling-upgrade mode for term %d (votes=%d legacy=%d quorum=%d)",
-						newTerm, preVotes, preLegacy404, quorum)
-				}
-			}
-			return
-		}
 		// 少数派分区: Pre-Vote 失败即停止, 绝不递增 Term!
 		g.SetElectionMeta("quorum", quorum, preVotes)
 		g.SetActingMaster(false)
@@ -235,8 +219,12 @@ func QuorumTick() {
 	}
 
 	// Pre-Vote 达到法定多数 → 正式递增 Term 发起法定多数选主
-	newTerm := g.BeginElectionTerm(selfEp)
-	votes, legacy404, higherTerm, activeLeader := requestVotes(others, newTerm, selfEp, g.LocalVersion().Epoch, false)
+	newTerm, err := g.BeginElectionTerm(selfEp)
+	if err != nil {
+		seelog.Error("[quorum] persist election state failed, skip this election: ", err)
+		return
+	}
+	votes, higherTerm, activeLeader := requestVotes(others, newTerm, selfEp, g.LocalVersion().Epoch, false)
 	if higherTerm > newTerm {
 		g.StepDownQuorum(higherTerm, activeLeader)
 		g.SetElectionMeta("quorum", quorum, votes)
@@ -256,25 +244,6 @@ func QuorumTick() {
 		}
 		return
 	}
-	if legacy404 > 0 && votes+legacy404 >= quorum {
-		// 滚动升级过渡: 检查是否还有更高优先级的候选在线
-		higherAlive := false
-		for i := 0; i < prio; i++ {
-			if _, ok := probeClusterInfo(candidates[i], 2*time.Second); ok {
-				higherAlive = true
-				break
-			}
-		}
-		if !higherAlive {
-			if g.BecomeQuorumLeader(newTerm, selfEp, quorumLeaseDur, quorum, votes+legacy404) {
-				g.SetElectionMeta("legacy", quorum, votes+legacy404)
-				seelog.Infof("[quorum] elected acting master in rolling-upgrade mode for term %d (votes=%d legacy=%d quorum=%d)",
-					newTerm, votes, legacy404, quorum)
-			}
-		}
-		return
-	}
-
 	// 未达法定多数(处于少数派分区): 严禁成为主节点
 	g.SetElectionMeta("quorum", quorum, votes)
 	g.SetActingMaster(false)
@@ -282,7 +251,7 @@ func QuorumTick() {
 		newTerm, votes, len(voters), quorum)
 }
 
-func broadcastHeartbeat(others []string, term uint64, leader string, epoch int64) (acks, legacy404 int, higherTerm uint64, higherLeader string) {
+func broadcastHeartbeat(others []string, term uint64, leader string, epoch int64) (acks int, higherTerm uint64, higherLeader string) {
 	acks = 1 // 自己
 	req := g.HeartbeatRequest{
 		Term:    term,
@@ -310,8 +279,6 @@ func broadcastHeartbeat(others []string, term uint64, leader string, epoch int64
 					higherTerm = resp.Term
 					higherLeader = resp.Leader
 				}
-			case rpcLegacy404:
-				legacy404++
 			}
 		}(ep)
 	}
@@ -319,7 +286,7 @@ func broadcastHeartbeat(others []string, term uint64, leader string, epoch int64
 	return
 }
 
-func requestVotes(others []string, term uint64, candidate string, epoch int64, preVote bool) (votes, legacy404 int, higherTerm uint64, activeLeader string) {
+func requestVotes(others []string, term uint64, candidate string, epoch int64, preVote bool) (votes int, higherTerm uint64, activeLeader string) {
 	votes = 1 // 投给自己
 	req := g.VoteRequest{
 		Term:      term,
@@ -351,8 +318,6 @@ func requestVotes(others []string, term uint64, candidate string, epoch int64, p
 						activeLeader = resp.Leader
 					}
 				}
-			case rpcLegacy404:
-				legacy404++
 			}
 		}(ep)
 	}

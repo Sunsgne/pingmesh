@@ -52,9 +52,9 @@ type HeartbeatRequest struct {
 }
 
 type HeartbeatResponse struct {
-	Term  uint64 `json:"term"`
-	OK    bool   `json:"ok"`
-	Epoch int64  `json:"epoch"`
+	Term   uint64 `json:"term"`
+	OK     bool   `json:"ok"`
+	Epoch  int64  `json:"epoch"`
 	Leader string `json:"leader,omitempty"`
 }
 
@@ -138,19 +138,40 @@ func LoadElectionState() {
 	}
 }
 
-func saveElectionLocked() {
+func saveElectionLocked() error {
 	p := electionPath()
 	if p == "" {
-		return
+		return nil
 	}
 	b, err := json.Marshal(ElectionPersist{
 		Term:     electionSt.Term,
 		VotedFor: electionSt.VotedFor,
 	})
 	if err != nil {
-		return
+		return err
 	}
-	_ = writeFileAtomic(p, b, 0600)
+	return writeFileAtomic(p, b, 0600)
+}
+
+// 心跳租约上限: 防止异常取值长期冻结选举
+const maxLeaseMs = 30000
+
+// electable 端点是否在主节点候选名单内(只比较主机部分)。名单为空说明尚未同步到配置, 不作限制。
+func electable(ep string) bool {
+	list := MasterList()
+	if len(list) == 0 {
+		return true
+	}
+	host := ep
+	if i := strings.LastIndex(ep, ":"); i > 0 {
+		host = ep[:i]
+	}
+	for _, c := range list {
+		if endpointHasAddr(c, host) {
+			return true
+		}
+	}
+	return false
 }
 
 // GetElectionSnapshot 返回当前选主状态快照(供 /metrics 与 /api/cluster/status.json 使用)。
@@ -188,13 +209,18 @@ func SetStartupGrace(d time.Duration) {
 }
 
 // BeginElectionTerm 候选者发起新一轮选举: 任期+1 并投给自己, 持久化后返回新任期。
-func BeginElectionTerm(selfEp string) uint64 {
+// 落盘失败时撤销并返回错误: 未持久化的自投票在重启后会丢失, 可能造成同任期双投。
+func BeginElectionTerm(selfEp string) (uint64, error) {
 	electionMu.Lock()
 	defer electionMu.Unlock()
+	oldTerm, oldVote := electionSt.Term, electionSt.VotedFor
 	electionSt.Term++
 	electionSt.VotedFor = selfEp
-	saveElectionLocked()
-	return electionSt.Term
+	if err := saveElectionLocked(); err != nil {
+		electionSt.Term, electionSt.VotedFor = oldTerm, oldVote
+		return oldTerm, err
+	}
+	return electionSt.Term, nil
 }
 
 // BecomeQuorumLeader 赢得法定多数选票后正式晋升为当前任期领导者并建立租约。
@@ -213,14 +239,14 @@ func BecomeQuorumLeader(term uint64, selfEp string, lease time.Duration, quorumS
 	return true
 }
 
-// RenewLeaderLease 领导者收到法定多数心跳确认后续约。
-func RenewLeaderLease(term uint64, lease time.Duration, quorumSize, acks int) bool {
+// RenewLeaderLease 领导者收到法定多数心跳确认后续约。until 以心跳发出时刻起算, 保证不晚于跟随者的租约到期。
+func RenewLeaderLease(term uint64, until time.Time, quorumSize, acks int) bool {
 	electionMu.Lock()
 	defer electionMu.Unlock()
 	if term != electionSt.Term {
 		return false
 	}
-	electionSt.LeaseUntil = time.Now().Add(lease)
+	electionSt.LeaseUntil = until
 	electionSt.Mode = "quorum"
 	electionSt.QuorumSize = quorumSize
 	electionSt.LastAcks = acks
@@ -255,10 +281,15 @@ func StepDownQuorum(newTerm uint64, newLeader string) {
 // HandleVoteRequest 处理远端候选者的拉票请求(Raft RequestVote + 领导者租约护卫)。
 func HandleVoteRequest(req VoteRequest) VoteResponse {
 	localEpoch := LocalVersion().Epoch
+	allowed := electable(req.Candidate)
 	now := time.Now()
 
 	electionMu.Lock()
 	defer electionMu.Unlock()
+
+	if !allowed {
+		return VoteResponse{Term: electionSt.Term, Granted: false, Reason: "not_candidate"}
+	}
 
 	// 1) 租约护卫(防分区回归干扰): 当前已知领导者租约仍有效且不是该候选者时直接拒绝,
 	//    避免被隔离节点无限自增 Term 后打断健康集群的现有领导者。
@@ -317,9 +348,13 @@ func HandleVoteRequest(req VoteRequest) VoteResponse {
 
 	// 5) 每任期最多投一票
 	if electionSt.VotedFor == "" || electionSt.VotedFor == req.Candidate {
+		prevVote := electionSt.VotedFor
 		electionSt.VotedFor = req.Candidate
+		if err := saveElectionLocked(); err != nil {
+			electionSt.VotedFor = prevVote
+			return VoteResponse{Term: electionSt.Term, Granted: false, Reason: "persist_failed"}
+		}
 		electionSt.LeaseUntil = now.Add(5 * time.Second) // 给刚投过票的候选短暂窗口, 避免同时抢票
-		saveElectionLocked()
 		return VoteResponse{
 			Term:    electionSt.Term,
 			Granted: true,
@@ -341,12 +376,15 @@ func HandleHeartbeat(req HeartbeatRequest) HeartbeatResponse {
 	leaseMs := req.LeaseMs
 	if leaseMs < 3000 {
 		leaseMs = 15000
+	} else if leaseMs > maxLeaseMs {
+		leaseMs = maxLeaseMs
 	}
+	allowed := electable(req.Leader)
 
 	electionMu.Lock()
 	defer electionMu.Unlock()
 
-	if req.Term < electionSt.Term {
+	if !allowed || req.Term < electionSt.Term {
 		return HeartbeatResponse{
 			Term:   electionSt.Term,
 			OK:     false,

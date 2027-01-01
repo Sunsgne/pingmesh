@@ -502,7 +502,7 @@ func ParseConfig(ver string) {
 
 func SaveCloudConfig(url string) (Config, error) {
 	config := Config{}
-	client := NewHTTPClient(5 * time.Second)
+	client := NewPeerClient(5 * time.Second)
 	pwd := GetPassword()
 	// 节点间同步: 携带 HMAC 签名并请求加密载荷
 	sep := "?"

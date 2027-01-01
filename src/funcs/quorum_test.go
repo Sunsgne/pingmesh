@@ -2,6 +2,7 @@ package funcs
 
 import (
 	"encoding/json"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -111,25 +112,48 @@ func TestQuorumElectionAndPartitionStepDown(t *testing.T) {
 	}
 }
 
-func TestQuorumRollingUpgradeLegacy404Compat(t *testing.T) {
-	// 模拟滚动升级过渡期: 两个对端节点均在线但运行旧版本(返回 404)
-	legacyPeer := func() *httptest.Server {
-		return httptest.NewServer(http.NotFoundHandler())
-	}
-	p1, p2 := legacyPeer(), legacyPeer()
+// 不支持选主接口的节点不算支持者: 否则两个互不可达的候选会把同一批旧节点各算一遍, 同时当选
+func TestQuorumIgnoresPeersWithoutElectionAPI(t *testing.T) {
+	p1, p2 := httptest.NewServer(http.NotFoundHandler()), httptest.NewServer(http.NotFoundHandler())
 	defer p1.Close()
 	defer p2.Close()
-
-	peers := []string{strings.TrimPrefix(p1.URL, "http://"), strings.TrimPrefix(p2.URL, "http://")}
-	cleanup := setupQuorumTestConfig(t, "10.99.0.1", peers)
+	cleanup := setupQuorumTestConfig(t, "10.99.0.1", []string{strings.TrimPrefix(p1.URL, "http://"), strings.TrimPrefix(p2.URL, "http://")})
 	defer cleanup()
 
-	// 主节点(prio=0)应借助可达 404 节点维持平滑升级过渡而不丢失领导权
 	QuorumTick()
-	if !g.IsActingMaster() {
-		t.Fatal("rolling upgrade with reachable legacy 404 peers should keep primary leader active")
+	if g.IsActingMaster() || g.GetElectionSnapshot().Term != 0 {
+		t.Fatalf("404 peers must not count towards quorum: %+v", g.GetElectionSnapshot())
 	}
-	if st := g.GetElectionSnapshot(); st.Mode != "legacy" {
-		t.Fatalf("expected mode=legacy during rolling upgrade, got %+v", st)
+}
+
+func TestQuorumRejectsTamperedOrUnsignedResponse(t *testing.T) {
+	var mode atomic.Int32 // 0=正确签名 1=改写响应 2=去掉签名
+	peer := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		body, _ := io.ReadAll(r.Body)
+		if !g.VerifyRequestBody(r.URL.Path, r.FormValue("nonce"), r.FormValue(g.BodySignParam), body) {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		out, _ := json.Marshal(g.HeartbeatResponse{Term: 1, OK: true})
+		sign := g.SignResponseBody(r.URL.Path, r.FormValue("nonce"), out)
+		if mode.Load() == 1 {
+			out, _ = json.Marshal(g.HeartbeatResponse{Term: 99, OK: false})
+		}
+		if mode.Load() != 2 {
+			w.Header().Set(g.BodySignHeader, sign)
+		}
+		_, _ = w.Write(out)
+	}))
+	defer peer.Close()
+	ep := strings.TrimPrefix(peer.URL, "http://")
+	cleanup := setupQuorumTestConfig(t, "10.99.0.1", []string{ep})
+	defer cleanup()
+	defer signedPeers.Delete(ep)
+
+	for i, want := range []int{2, 1, 1} {
+		mode.Store(int32(i))
+		if acks, higher, _ := broadcastHeartbeat([]string{ep}, 1, "10.99.0.1:8899", 1); acks != want || higher != 0 {
+			t.Fatalf("mode %d: acks=%d higher=%d, want acks=%d higher=0", i, acks, higher, want)
+		}
 	}
 }

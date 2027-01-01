@@ -38,7 +38,7 @@ type clusterPeerInfo struct {
 func probeClusterInfo(endpoint string, timeout time.Duration) (clusterPeerInfo, bool) {
 	info := clusterPeerInfo{Endpoint: endpoint}
 	url := "http://" + endpoint + "/api/clusterinfo.json"
-	client := g.NewHTTPClient(timeout)
+	client := g.NewPeerClient(timeout)
 	resp, err := client.Get(g.SignURL(url, g.GetPassword()))
 	if err != nil {
 		return info, false
@@ -84,7 +84,10 @@ func ClusterSync() {
 			// cloud 模式但候选列表只有自己(配置尚未带 Master 列表): 退回原始 Endpoint 同步
 			syncFromEndpoint(modeEndpoint)
 		}
-		g.SetActingMaster(true)
+		// 选主模式下由 QuorumTick 裁决; 只有没有其他投票节点的单机才能直接当主
+		if !g.QuorumEnabled() || len(g.VoterList()) <= 1 {
+			g.SetActingMaster(true)
+		}
 		return
 	}
 
@@ -192,7 +195,7 @@ var alertStateSynced bool
 // SyncAlertStateFrom 从代理主节点加密拉取报警事件与全局屏蔽，供备机无缝容灾接管。
 func SyncAlertStateFrom(endpoint string) error {
 	u := "http://" + endpoint + "/api/cluster/alertstate.json"
-	client := g.NewHTTPClient(6 * time.Second)
+	client := g.NewPeerClient(6 * time.Second)
 	pwd := g.GetPassword()
 	resp, err := client.Get(g.SignURL(u, pwd))
 	if err != nil {
@@ -226,11 +229,11 @@ func SyncAlertStateFrom(endpoint string) error {
 // force=true 时无视版本号直接采纳(节点初次 join 时以主节点为准)。
 func SyncUsersFrom(endpoint string, force bool) error {
 	url := "http://" + endpoint + "/api/users.json"
-	client := g.NewHTTPClient(6 * time.Second)
+	client := g.NewPeerClient(6 * time.Second)
 	pwd := g.GetPassword()
 	resp, err := client.Get(g.SignURL(url, pwd))
 	if err != nil {
-		seelog.Error("[func:SyncUsersFrom] pull users from ", endpoint, " failed: ", err)
+		seelog.Error("[func:SyncUsersFrom] pull users from ", endpoint, " failed: ", g.RedactURLError(err))
 		return err
 	}
 	defer resp.Body.Close()
@@ -341,7 +344,7 @@ func syncFromEndpoint(endpoint string) {
 		return
 	}
 	if _, err := g.SaveCloudConfig(endpoint); err != nil {
-		seelog.Error("[func:syncFromEndpoint] pull config from ", endpoint, " failed: ", err)
+		seelog.Error("[func:syncFromEndpoint] pull config from ", endpoint, " failed: ", g.RedactURLError(err))
 		return
 	}
 	if err := g.SaveConfig(); err != nil {
@@ -600,7 +603,7 @@ func BroadcastSyncNow() (okCount int, total int) {
 	if total == 0 {
 		return 0, 0
 	}
-	client := g.NewHTTPClient(3 * time.Second)
+	client := g.NewPeerClient(3 * time.Second)
 	sem := make(chan struct{}, 8)
 	var wg sync.WaitGroup
 	var mu sync.Mutex

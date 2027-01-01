@@ -40,7 +40,8 @@ const (
 var (
 	nonceMu         sync.Mutex
 	nonceSeen       = map[string]int64{} // nonce -> 过期时间(unix)
-	lastSkewLogUnix int64
+	lastSkewLogMono int64                // 距进程启动的秒数; 用单调时钟, 系统时间回拨不会让告警日志长期静默
+	signProcStart   = time.Now()
 )
 
 func clusterKey(token string) []byte {
@@ -129,8 +130,9 @@ func VerifySignDetail(path, ts, nonce, sign string) (SignStatus, int64) {
 	if st != SignOK {
 		if st == SignClockSkew {
 			now := time.Now().Unix()
-			prev := atomic.LoadInt64(&lastSkewLogUnix)
-			if now-prev >= 30 && atomic.CompareAndSwapInt64(&lastSkewLogUnix, prev, now) {
+			mono := int64(time.Since(signProcStart)/time.Second) + 31
+			prev := atomic.LoadInt64(&lastSkewLogMono)
+			if mono-prev >= 30 && atomic.CompareAndSwapInt64(&lastSkewLogMono, prev, mono) {
 				seelog.Warnf("[sign] clock skew rejected on %s: peer_ts=%s local_ts=%d diff=%+ds (window=±%ds)", path, ts, now, diff, signWindow)
 			}
 		}

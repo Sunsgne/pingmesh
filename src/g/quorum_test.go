@@ -112,13 +112,71 @@ func TestVoterListIncludesAllMeshWitnesses(t *testing.T) {
 	}
 
 	// 验证退位清除 ActingMaster
+	oldRoot := Root
+	Root = ""
+	defer func() { Root = oldRoot }()
 	ResetElectionStateForTest()
-	BecomeQuorumLeader(BeginElectionTerm("10.100.1.8:8899"), "10.100.1.8:8899", 10*time.Second, 3, 4)
+	term, err := BeginElectionTerm("10.100.1.8:8899")
+	if err != nil {
+		t.Fatal(err)
+	}
+	BecomeQuorumLeader(term, "10.100.1.8:8899", 10*time.Second, 3, 4)
 	if !IsActingMaster() {
 		t.Fatal("expected acting master after winning quorum")
 	}
 	StepDownQuorum(2, "10.100.1.3:8899")
 	if IsActingMaster() {
 		t.Fatal("expected acting master false after step-down")
+	}
+}
+
+func TestElectionRejectsNonCandidateAndCapsLease(t *testing.T) {
+	CfgLock.Lock()
+	oldMode, oldPort := Cfg.Mode, Cfg.Port
+	Cfg.Port = 8899
+	Cfg.Mode = map[string]string{"Master": "10.0.0.1:8899", "Standbys": "10.0.0.2:8899", "Epoch": "1"}
+	CfgLock.Unlock()
+	ResetElectionStateForTest()
+	defer func() {
+		CfgLock.Lock()
+		Cfg.Mode, Cfg.Port = oldMode, oldPort
+		CfgLock.Unlock()
+		ResetElectionStateForTest()
+	}()
+
+	if r := HandleHeartbeat(HeartbeatRequest{Term: 9, Leader: "10.0.0.7:8899", Epoch: 1, LeaseMs: 15000}); r.OK || GetElectionSnapshot().Term != 0 {
+		t.Fatalf("heartbeat from a non-candidate must be rejected without changing the term: %+v", r)
+	}
+	if r := HandleVoteRequest(VoteRequest{Term: 1, Candidate: "10.0.0.7:8899", Epoch: 1}); r.Granted {
+		t.Fatalf("non-candidate must not get a vote: %+v", r)
+	}
+	if r := HandleHeartbeat(HeartbeatRequest{Term: 1, Leader: "10.0.0.1:8899", Epoch: 1, LeaseMs: 1 << 40}); !r.OK {
+		t.Fatalf("heartbeat from the primary rejected: %+v", r)
+	}
+	if left := time.Until(GetElectionSnapshot().LeaseUntil); left > 31*time.Second {
+		t.Fatalf("lease not capped: %v", left)
+	}
+}
+
+func TestVoteNotGrantedWhenPersistFails(t *testing.T) {
+	oldRoot := Root
+	Root = filepath.Join(t.TempDir(), "missing")
+	CfgLock.Lock()
+	oldMode := Cfg.Mode
+	Cfg.Mode = map[string]string{"Epoch": "1"}
+	CfgLock.Unlock()
+	ResetElectionStateForTest()
+	defer func() {
+		Root = oldRoot
+		CfgLock.Lock()
+		Cfg.Mode = oldMode
+		CfgLock.Unlock()
+		ResetElectionStateForTest()
+	}()
+	if r := HandleVoteRequest(VoteRequest{Term: 1, Candidate: "10.0.0.1:8899", Epoch: 1}); r.Granted || r.Reason != "persist_failed" {
+		t.Fatalf("vote must not be granted when it cannot be persisted: %+v", r)
+	}
+	if _, err := BeginElectionTerm("10.0.0.1:8899"); err == nil {
+		t.Fatal("starting a term must fail when it cannot be persisted")
 	}
 }
