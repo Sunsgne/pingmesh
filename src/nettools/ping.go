@@ -14,25 +14,50 @@ import (
 )
 
 // 共享 ICMP socket + 应答分发器。
-// 旧实现每次 ping 都新建 raw socket, 且每个 socket 都会收到整机全部 ICMP
-// 回包, N 个目标并发时包处理量是 O(N^2)。现在全进程仅一个探测 socket,
-// 读循环按 (id,seq) 把应答派发给等待者, 包处理量回到 O(N)。
+// 全进程仅按源 IP 维护单个探测 socket，读循环按 (id,seq) 把应答派发给等待者。
+// 每次探测使用独立的单次应答回调或独立 channel（不再把 channel 放回 sync.Pool），
+// 避免超时回收与迟到回包并发写入导致的串包/假低延迟。
 
 var (
 	pingSeq uint32 // 全局自增, 生成唯一 (id,seq)
+
+	// 预分配最大长度 payload 模板，发包时零分配直接切片
+	basePayload = bytes.Repeat([]byte("ZENLENET-PingMesh!"), 1472/18+1)[:1472]
 
 	// 按源IP维护探测 socket(""=系统默认路由), 支持多网口(公网/专线)分开探测
 	socketsMu sync.Mutex
 	sockets   = map[string]net.PacketConn{}
 
 	pendingMu sync.Mutex
-	pending   = map[uint64]chan struct{}{}
-
-	chPool = sync.Pool{New: func() any { return make(chan struct{}, 1) }}
+	pending   = map[uint64]pendingEntry{}
 )
+
+type pendingEntry struct {
+	sentAt  time.Time
+	ch      chan float64
+	onReply func(rttMs float64)
+}
 
 func pingKey(id, seq int) uint64 {
 	return uint64(uint16(id))<<16 | uint64(uint16(seq))
+}
+
+func nextICMPIdSeq() (id, sq int, key uint64) {
+	v := atomic.AddUint32(&pingSeq, 1)
+	id = int(uint16(v>>16)) | 0x1
+	sq = int(uint16(v))
+	key = pingKey(id, sq)
+	return
+}
+
+func clampPayloadSize(size int) int {
+	if size < 8 {
+		return 8
+	}
+	if size > 1472 {
+		return 1472
+	}
+	return size
 }
 
 // getPingSocket 获取(或创建)绑定到指定源IP的探测 socket
@@ -70,6 +95,7 @@ func pingReadLoop(src string, conn net.PacketConn) {
 	buf := make([]byte, 1600)
 	for {
 		n, _, err := conn.ReadFrom(buf)
+		recvAt := time.Now()
 		if err != nil {
 			if ne, ok := err.(net.Error); ok && ne.Temporary() {
 				continue
@@ -93,12 +119,20 @@ func pingReadLoop(src string, conn net.PacketConn) {
 		}
 		key := pingKey(rply.ID, rply.Seq)
 		pendingMu.Lock()
-		ch := pending[key]
-		delete(pending, key)
+		ent, exists := pending[key]
+		if exists {
+			delete(pending, key)
+		}
 		pendingMu.Unlock()
-		if ch != nil {
+		if !exists {
+			continue
+		}
+		rttMs := float64(recvAt.Sub(ent.sentAt).Nanoseconds()) / 1e6
+		if ent.onReply != nil {
+			ent.onReply(rttMs)
+		} else if ent.ch != nil {
 			select {
-			case ch <- struct{}{}:
+			case ent.ch <- rttMs:
 			default:
 			}
 		}
@@ -123,65 +157,149 @@ func RunPingFrom(IpAddr *net.IPAddr, maxrtt time.Duration, size int, srcip strin
 	if err != nil {
 		return 0, err
 	}
-	if size < 8 {
-		size = 8
+	size = clampPayloadSize(size)
+	id, sq, key := nextICMPIdSeq()
+	msg := icmp.Message{
+		Type: ipv4.ICMPTypeEcho,
+		Code: 0,
+		Body: &icmp.Echo{ID: id, Seq: sq, Data: basePayload[:size]},
 	}
-	if size > 1472 {
-		size = 1472
-	}
-	// 唯一 (id,seq): 高 16 位做 id, 低 16 位做 seq
-	v := atomic.AddUint32(&pingSeq, 1)
-	id := int(uint16(v >> 16)) | 0x1
-	sq := int(uint16(v))
-
-	payload := bytes.Repeat([]byte("ZENLENET-PingMesh!"), size/18+1)[:size]
-	msg := icmp.Message{Type: ipv4.ICMPTypeEcho, Code: 0,
-		Body: &icmp.Echo{ID: id, Seq: sq, Data: payload}}
 	wire, err := msg.Marshal(nil)
 	if err != nil {
 		return 0, err
 	}
 
-	ch := chPool.Get().(chan struct{})
-	// drain if previous use left a signal
-	select {
-	case <-ch:
-	default:
-	}
-	key := pingKey(id, sq)
+	ch := make(chan float64, 1)
 	pendingMu.Lock()
-	pending[key] = ch
+	pending[key] = pendingEntry{sentAt: time.Now(), ch: ch}
 	pendingMu.Unlock()
-	cleanup := func() {
-		pendingMu.Lock()
-		if pending[key] == ch {
-			delete(pending, key)
-		}
-		pendingMu.Unlock()
-		select {
-		case <-ch:
-		default:
-		}
-		chPool.Put(ch)
-	}
 
-	sendOn := time.Now()
 	if _, err := conn.WriteTo(wire, IpAddr); err != nil {
-		cleanup()
+		pendingMu.Lock()
+		delete(pending, key)
+		pendingMu.Unlock()
 		return 0, err
 	}
 	timer := time.NewTimer(maxrtt)
 	defer timer.Stop()
 	select {
-	case <-ch:
-		// success: return channel to pool without double-drain issues
+	case rtt := <-ch:
+		return rtt, nil
+	case <-timer.C:
 		pendingMu.Lock()
 		delete(pending, key)
 		pendingMu.Unlock()
-		chPool.Put(ch)
-		return float64(time.Since(sendOn).Nanoseconds()) / 1e6, nil
-	case <-timer.C:
-		cleanup()
 		return 0, errors.New("timeout")
 	}
+}
+
+// RunPingBatchPaced 单协程按节拍轮转发包 + 共享收包回调，消除每包创建 goroutine 与 Timer 的开销。
+// 对每个目标发送 count 个包，每两个包间隔 slot，单包超过 timeout 视为丢包(-1)。
+func RunPingBatchPaced(ips []*net.IPAddr, count int, slot, timeout time.Duration, size int) [][]float64 {
+	n := len(ips)
+	rtts := make([][]float64, n)
+	for i := 0; i < n; i++ {
+		rtts[i] = make([]float64, count)
+		for j := 0; j < count; j++ {
+			rtts[i][j] = -1
+		}
+	}
+	if n == 0 || count <= 0 {
+		return rtts
+	}
+	conn, err := getPingSocket("")
+	if err != nil {
+		return rtts
+	}
+	size = clampPayloadSize(size)
+	payload := basePayload[:size]
+	maxRttMs := float64(timeout.Nanoseconds()) / 1e6
+
+	type sentMeta struct {
+		key uint64
+	}
+	sentKeys := make([]sentMeta, 0, n*count)
+	var inflight int64
+	doneCh := make(chan struct{}, 1)
+	var rttMu sync.Mutex
+	closed := false
+
+	start := time.Now()
+	k := 0
+	for pi := 0; pi < count; pi++ {
+		for ti := 0; ti < n; ti++ {
+			if wait := time.Until(start.Add(time.Duration(k) * slot)); wait > 0 {
+				time.Sleep(wait)
+			}
+			k++
+			ip := ips[ti]
+			if ip == nil {
+				continue
+			}
+			id, sq, key := nextICMPIdSeq()
+			msg := icmp.Message{
+				Type: ipv4.ICMPTypeEcho,
+				Code: 0,
+				Body: &icmp.Echo{ID: id, Seq: sq, Data: payload},
+			}
+			wire, err := msg.Marshal(nil)
+			if err != nil {
+				continue
+			}
+			atomic.AddInt64(&inflight, 1)
+			tIdx, pIdx := ti, pi
+			pendingMu.Lock()
+			pending[key] = pendingEntry{
+				sentAt: time.Now(),
+				onReply: func(rttMs float64) {
+					if rttMs <= maxRttMs {
+						rttMu.Lock()
+						if !closed {
+							rtts[tIdx][pIdx] = rttMs
+						}
+						rttMu.Unlock()
+					}
+					if atomic.AddInt64(&inflight, -1) == 0 {
+						select {
+						case doneCh <- struct{}{}:
+						default:
+						}
+					}
+				},
+			}
+			pendingMu.Unlock()
+			if _, err := conn.WriteTo(wire, ip); err != nil {
+				pendingMu.Lock()
+				if _, still := pending[key]; still {
+					delete(pending, key)
+					atomic.AddInt64(&inflight, -1)
+				}
+				pendingMu.Unlock()
+				continue
+			}
+			sentKeys = append(sentKeys, sentMeta{key: key})
+		}
+	}
+
+	// 最后一个包发出后，最多等待一个 timeout；若全部包提前回齐立即结束
+	if atomic.LoadInt64(&inflight) > 0 {
+		timer := time.NewTimer(timeout)
+		select {
+		case <-doneCh:
+		case <-timer.C:
+		}
+		timer.Stop()
+	}
+
+	// 清理本轮尚未收到回包的 pending 键，并置 closed 防止边界迟到回包与调用方读 rtts 竞态
+	pendingMu.Lock()
+	for _, s := range sentKeys {
+		delete(pending, s.key)
+	}
+	pendingMu.Unlock()
+	rttMu.Lock()
+	closed = true
+	rttMu.Unlock()
+
+	return rtts
 }

@@ -11,6 +11,7 @@ import (
 	"github.com/cihub/seelog"
 	"github.com/zenlenet/pingmesh/src/g"
 	"github.com/zenlenet/pingmesh/src/nettools"
+	"github.com/zenlenet/pingmesh/src/tsdb"
 	_ "modernc.org/sqlite"
 )
 
@@ -20,6 +21,9 @@ var pingSlots = make(chan struct{}, 2)
 
 // 单轮探测的最大并发目标数
 const maxConcurrentTargets = 256
+
+// engineLogOnce 仅在首次成功启用外置引擎时打一条 Info, 避免每轮刷屏
+var engineLogOnce sync.Once
 
 func Ping() {
 	start := time.Now()
@@ -31,7 +35,8 @@ func Ping() {
 	}
 	defer func() { <-pingSlots }()
 
-	targets := g.SelfCfg.Ping
+	self := g.SnapshotSelfCfg()
+	targets := self.Ping
 	if len(targets) == 0 {
 		go StartAlert()
 		return
@@ -43,18 +48,36 @@ func Ping() {
 	}
 
 	var batch []targetResult
+	usedRust := false
 	if canPaceUniform(targets) {
-		batch = pingCyclePaced(targets)
+		batch, usedRust = pingCyclePaced(targets)
 	} else {
 		batch = pingCycleParallel(targets)
 	}
 	PingStorageBatch(batch, start)
+	publishProbeSnapshot(batch, time.Since(start), usedRust)
 	go StartAlert()
 }
 
 type targetResult struct {
 	Addr string
 	Stat g.PingSt
+}
+
+// publishProbeSnapshot 把最近一轮探测结果写入自观测快照, 供 /metrics 读取。
+// engineActive 反映本轮实际是否使用了外置 Rust 引擎(而非仅检查二进制文件存在)。
+func publishProbeSnapshot(batch []targetResult, cycle time.Duration, engineActive bool) {
+	results := make([]g.ProbeResult, 0, len(batch))
+	for _, r := range batch {
+		results = append(results, g.ProbeResult{Target: r.Addr, St: r.Stat})
+	}
+	g.SetProbeSnapshot(g.ProbeSnapshot{
+		At:           time.Now(),
+		CycleSeconds: cycle.Seconds(),
+		Targets:      len(batch),
+		EngineActive: engineActive,
+		Results:      results,
+	})
 }
 
 // lossPercent 真实丢包率(保留两位小数), 避免 int 截断把 0.4%~0.9% 记成 0
@@ -77,7 +100,10 @@ func nodePhaseOffset() time.Duration {
 		spare = 800
 	}
 	h := fnv.New32a()
-	_, _ = h.Write([]byte(g.Cfg.Addr))
+	g.CfgLock.RLock()
+	selfAddr := g.Cfg.Addr
+	g.CfgLock.RUnlock()
+	_, _ = h.Write([]byte(selfAddr))
 	return time.Duration(h.Sum32()%uint32(spare)) * time.Millisecond
 }
 
@@ -99,18 +125,14 @@ func canPaceUniform(targets []string) bool {
 // pingCyclePaced 全目标轮转平滑发包:
 // 每目标仍保持原 interval/count(测量精度不变), 但把「同一时刻对 N 个目标齐射」
 // 摊成 interval/N 的均匀节拍, 显著降低本机突发与对端 icmp_msgs 限速误判丢包。
-func pingCyclePaced(targets []string) []targetResult {
+// 底层走单协程非阻塞发送 + 共享读协程回调，消除每包创建 goroutine 与 Timer 的 GC/调度压力。
+func pingCyclePaced(targets []string) ([]targetResult, bool) {
 	interval, count, timeout, size := probeParams()
 	n := len(targets)
 	ipaddrs := make([]*net.IPAddr, n)
-	rtts := make([][]float64, n)
 	for i, addr := range targets {
-		rtts[i] = make([]float64, count)
 		ip, err := net.ResolveIPAddr("ip", addr)
 		if err != nil {
-			for j := 0; j < count; j++ {
-				rtts[i][j] = -1
-			}
 			seelog.Debug("[func:pingCyclePaced] ", addr, " unable to resolve")
 			continue
 		}
@@ -123,40 +145,25 @@ func pingCyclePaced(targets []string) []targetResult {
 	}
 	to := time.Duration(timeout) * time.Millisecond
 
-	// 绝对时间轴节拍: 避免 time.Sleep 累计误差把整轮拖过周期上限。
-	var pwg sync.WaitGroup
-	start := time.Now()
-	k := 0
-	for pi := 0; pi < count; pi++ {
-		for ti := 0; ti < n; ti++ {
-			if wait := time.Until(start.Add(time.Duration(k) * slot)); wait > 0 {
-				time.Sleep(wait)
-			}
-			k++
-			ip := ipaddrs[ti]
-			if ip == nil {
-				continue
-			}
-			pwg.Add(1)
-			go func(ti, pi int, ip *net.IPAddr) {
-				defer pwg.Done()
-				delay, err := nettools.RunPingFrom(ip, to, size, "")
-				if err == nil {
-					rtts[ti][pi] = delay
-				} else {
-					rtts[ti][pi] = -1
-				}
-			}(ti, pi, ip)
-		}
+	// 优先走外置高精度引擎(pmprobe, 内核时间戳); 不可用或本轮失败时无缝回退到内置 Go 探测器。
+	engine := "go"
+	rtts, ok := nettools.RunPingEngine(ipaddrs, count, slot, to, size)
+	if ok {
+		engine = "rust"
+		engineLogOnce.Do(func() {
+			bin, _ := nettools.EngineAvailable()
+			seelog.Info("[func:pingCyclePaced] 启用外置高精度探测引擎 pmprobe: ", bin)
+		})
+	} else {
+		rtts = nettools.RunPingBatchPaced(ipaddrs, count, slot, to, size)
 	}
-	pwg.Wait()
 
 	batch := make([]targetResult, 0, n)
 	for i, addr := range targets {
 		batch = append(batch, targetResult{Addr: addr, Stat: finalizePingStat(rtts[i])})
 	}
-	seelog.Debug("[func:pingCyclePaced] paced ", n, " targets x ", count, " pkts, slot=", slot)
-	return batch
+	seelog.Debug("[func:pingCyclePaced] paced ", n, " targets x ", count, " pkts, slot=", slot, " engine=", engine)
+	return batch, engine == "rust"
 }
 
 // pingCycleParallel 链路级参数不一致时的回退: 每目标独立探测, 但仍做目标间相位错开
@@ -184,10 +191,12 @@ func pingCycleParallel(targets []string) []targetResult {
 
 // probeParams 探测引擎参数(毫秒级); count 为当前10秒周期的发包数
 func probeParams() (interval, count, timeout, size int) {
+	g.CfgLock.RLock()
 	interval = g.Cfg.Base["Pinginterval"]
 	perMin := g.Cfg.Base["Pingcount"]
 	timeout = g.Cfg.Base["Pingtimeout"]
 	size = g.Cfg.Base["Pingsize"]
+	g.CfgLock.RUnlock()
 	if interval < 10 {
 		interval = 3000
 	}
@@ -206,7 +215,8 @@ func probeParams() (interval, count, timeout, size int) {
 
 // linkRule 该目标在本节点监测规则中的条目
 func linkRule(addr string) map[string]string {
-	for _, t := range g.SelfCfg.Topology {
+	self := g.SnapshotSelfCfg()
+	for _, t := range self.Topology {
 		if t["Addr"] == addr {
 			return t
 		}
@@ -217,7 +227,7 @@ func linkRule(addr string) map[string]string {
 // probeParamsFor 链路级探测参数: 在全局默认基础上应用该链路的覆盖值
 func probeParamsFor(addr string) (interval, count, timeout, size int, srcip string) {
 	interval, count, timeout, size = probeParams()
-	perMin := g.Cfg.Base["Pingcount"]
+	perMin := g.GetBaseInt("Pingcount")
 	t := linkRule(addr)
 	if t == nil {
 		return
@@ -378,4 +388,26 @@ func PingStorageBatch(batch []targetResult, start time.Time) {
 		return
 	}
 	seelog.Debug("[func:PingStorageBatch] (", logtime, ") stored ", len(batch), " targets in one tx")
+
+	// 双写嵌入式时序库(不持 SQLite 锁, 失败不影响主链路与告警)
+	if st := tsdb.Default(); st != nil {
+		alignedTs := g.AlignUnixProbe(start.Unix())
+		pts := make([]tsdb.Point, 0, len(batch))
+		for _, r := range batch {
+			pts = append(pts, tsdb.Point{
+				Target: r.Addr,
+				Sample: tsdb.Sample{
+					Ts:       alignedTs,
+					MaxDelay: r.Stat.MaxDelay,
+					MinDelay: r.Stat.MinDelay,
+					AvgDelay: r.Stat.AvgDelay,
+					LossPk:   r.Stat.LossPk,
+					Jitter:   r.Stat.Jitter,
+				},
+			})
+		}
+		if err := st.AppendBatch(pts); err != nil {
+			seelog.Error("[func:PingStorageBatch] tsdb append ", err)
+		}
+	}
 }

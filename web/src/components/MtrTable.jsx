@@ -48,7 +48,7 @@ export default function MtrTable({ hops, targetIp }) {
           const avg = h.Avg / 1e6;
           const reached = !timeout && targetIp && h.Host === targetIp;
           const pct = Math.max(2, Math.round((avg / maxAvg) * 100));
-          const bar = avg >= 150 ? 'linear-gradient(90deg, #fb7185, #f43f5e)' : avg >= 50 ? 'linear-gradient(90deg, #f59e0b, #fb923c)' : 'linear-gradient(90deg, #6366f1, #8b5cf6)';
+          const bar = avg >= 150 ? palette.red : avg >= 50 ? palette.yellow : palette.primary;
           return (
             <TableRow key={i} sx={{ ...(reached ? { '& td': { bgcolor: palette.greenSoft } } : {}), ...(timeout ? { '& td': { color: '#b6c2d2' } } : {}) }}>
               <TableCell>

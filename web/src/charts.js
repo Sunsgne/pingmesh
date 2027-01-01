@@ -24,12 +24,12 @@ const gradient = (alpha) => {
   try {
     return {
       color: new window.echarts.graphic.LinearGradient(0, 0, 0, 1, [
-        { offset: 0, color: `rgba(99,102,241,${alpha})` },
-        { offset: 1, color: 'rgba(99,102,241,.02)' },
+        { offset: 0, color: `rgba(0,135,58,${alpha})` },
+        { offset: 1, color: 'rgba(0,135,58,.02)' },
       ]),
     };
   } catch (e) {
-    return { color: 'rgba(99,102,241,.15)' };
+    return { color: 'rgba(0,135,58,.15)' };
   }
 };
 
@@ -93,97 +93,114 @@ export function miniChartOption(raw) {
       axisLine: { show: false }, axisTick: { show: false },
     },
     yAxis: [
-      { type: 'value', min: 0, scale: false, axisLabel: { fontSize: 10, color: palette.text3, hideOverlap: true }, splitLine: { lineStyle: { color: '#f1f5f9' } }, splitNumber: 3 },
+      { type: 'value', min: 0, scale: false, axisLabel: { fontSize: 10, color: palette.text3, hideOverlap: true }, splitLine: { lineStyle: { color: '#f0f1f3' } }, splitNumber: 3 },
       { type: 'value', min: 0, max: 100, show: false },
     ],
     series: [
       {
         name: '延迟', type: 'line', animation: false, showSymbol: false, smooth: false, connectNulls: false, clip: true,
-        itemStyle: { color: palette.primary2 }, lineStyle: { width: 2 }, areaStyle: gradient(0.28),
+        itemStyle: { color: palette.primary2 }, lineStyle: { width: 1.6 }, areaStyle: gradient(0.14),
         data: bridged(d && d.avgdelay),
       },
       {
         name: '丢包率', type: 'line', yAxisIndex: 1, animation: false, showSymbol: false, connectNulls: false, clip: true,
-        itemStyle: { color: '#f43f5e' }, lineStyle: { width: 1.4, type: 'dashed' },
+        itemStyle: { color: palette.red }, lineStyle: { width: 1.4, type: 'dashed' },
         data: bridged(d && d.losspk),
       },
     ],
   };
 }
 
-const line = (name, color, extra) => ({
-  name, type: 'line', animation: false, showSymbol: false, smooth: true, connectNulls: false, clip: true,
-  emphasis: { disabled: true }, itemStyle: { color }, ...extra,
-});
+// 延迟轴不从 0 起, 但至少留出数值 25% 的上下余量, 避免把零点几毫秒的正常抖动放大成剧烈波动
+function delayRange(seriesList, baseline) {
+  let lo = Infinity; let hi = -Infinity;
+  seriesList.forEach((s) => s.values.forEach((v) => { if (v != null) { if (v < lo) lo = v; if (v > hi) hi = v; } }));
+  if (baseline > 0) { lo = Math.min(lo, baseline); hi = Math.max(hi, baseline); }
+  if (!Number.isFinite(lo)) return { min: 0, max: 1 };
+  const pad = Math.max((hi - lo) * 0.5, hi * 0.25, 0.5);
+  const unit = 10 ** Math.floor(Math.log10(pad));
+  const min = Math.max(0, Math.floor((lo - pad) / unit) * unit);
+  return { min, max: Math.ceil((hi + pad * 0.6) / unit) * unit };
+}
 
-// 历史曲线大图, 对应旧版 openPingChart
-export function bigChartOption(raw) {
-  const d = trimTrailingGap(raw);
-  const lc = (d && d.lastcheck) || [];
-  const span = lc.length > 1 ? toTime(lc[lc.length - 1]) - toTime(lc[0]) : 0;
-  // 横轴只显示 时:分 (跨度超过 1 天带 月-日), 完整时间留在提示框里, 窄屏也不会被裁
+/** 把另一份曲线按时间对到 lastcheck 上(正反向来自两个节点, 采样时刻会差几秒) */
+export function alignSeries(lastcheck, other, key) {
+  const t = ((other && other.lastcheck) || []).map(toTime);
+  const v = (other && other[key]) || [];
+  const tol = Math.max(10, parseInt(other && other.step, 10) || 10) * 1000;
+  let k = 0;
+  return lastcheck.map((s) => {
+    const at = toTime(s);
+    while (k + 1 < t.length && Math.abs(t[k + 1] - at) <= Math.abs(t[k] - at)) k++;
+    return t.length && Math.abs(t[k] - at) <= tol ? v[k] : null;
+  });
+}
+
+/**
+ * 链路曲线: 延迟画线, 丢包画底部柱子(右轴给出百分比)。
+ * series = [{ name, color, kind: 'ms' | 'loss', values }]; compact 用于侧边详情; slider 给触屏放大用
+ */
+export function linkChartOption({ lastcheck = [], series = [], baseline = 0, compact = false, slider = false }) {
+  const list = series.map((s) => ({ ...s, values: s.kind === 'loss' ? sanitizeSeries(s.values) : bridged(s.values) }));
+  const ms = list.filter((s) => s.kind === 'ms');
+  const peak = Math.max(0, ...list.filter((s) => s.kind === 'loss').map((s) => s.values.reduce((a, v) => Math.max(a, v || 0), 0)));
+  const lossMax = [5, 10, 25, 50, 100].find((v) => peak <= v) || 100;
+  const { min, max } = delayRange(ms, baseline);
+  const span = lastcheck.length > 1 ? toTime(lastcheck[lastcheck.length - 1]) - toTime(lastcheck[0]) : 0;
   const shortLabel = (v) => { const s = String(v); return s.length < 16 ? s : span > 24 * 3600e3 ? s.substring(5, 16) : s.substring(11, 16); };
+  const fs = compact ? 10 : 11;
   return {
     animation: false,
+    grid: { left: 4, right: compact ? 4 : 10, top: 12, bottom: slider ? 40 : 4, containLabel: true },
     tooltip: {
-      trigger: 'axis', renderMode: 'richText', backgroundColor: 'rgba(15,23,42,.92)', borderWidth: 0, padding: [10, 14],
-      textStyle: { color: '#e2e8f0', fontSize: 12 }, confine: true, transitionDuration: 0, showDelay: 0, hideDelay: 0,
-      axisPointer: {
-        type: 'cross', animation: false, snap: true,
-        label: {
-          show: true, backgroundColor: palette.primary, precision: 2,
-          formatter: (p) => (p.axisDimension === 'y' ? fmtChartVal(p.value) : p.value),
-        },
-        crossStyle: { color: palette.text3, type: 'dashed' },
-      },
+      trigger: 'axis', renderMode: 'richText', backgroundColor: '#fff', borderColor: palette.border, borderWidth: 1, padding: [8, 12],
+      textStyle: { color: palette.text, fontSize: 12 }, confine: true, transitionDuration: 0,
+      // 触屏: 提示框贴到手指另一侧的上方, 不挡住正在看的位置
+      ...(slider ? { position: (pt, _p, _d, _r, size) => [pt[0] < size.viewSize[0] / 2 ? size.viewSize[0] - size.contentSize[0] - 4 : 4, 0] } : {}),
+      axisPointer: { lineStyle: { color: '#c9ced6' } },
       formatter: (params) => {
         if (!params || !params.length) return '';
-        const lines = [params[0].axisValueLabel || params[0].name || ''];
-        params.forEach((p) => lines.push(`${p.marker} ${p.seriesName}  ${p.seriesName === '丢包率' ? fmtLossPct(p.value) : fmtChartVal(p.value) + ' ms'}`));
-        return lines.join('\n');
+        return [params[0].axisValueLabel || params[0].name || '',
+          ...params.map((p) => `${p.marker} ${p.seriesName}  ${list[p.seriesIndex].kind === 'loss' ? fmtLossPct(p.value) : `${fmtChartVal(p.value)} ms`}`)].join('\n');
       },
     },
-    legend: {
-      // 6.x 起图例默认沉到底部, 会压住时间轴; 固定在绘图区上方
-      top: 0,
-      data: ['最大延迟', '平均延迟', '最小延迟', '丢包率', '抖动'],
-      selected: { 最大延迟: false, 最小延迟: false },
-      icon: 'roundRect', itemWidth: 14, itemHeight: 8, textStyle: { color: palette.text2, fontSize: 12 }, type: 'scroll',
-    },
-    grid: { left: 12, right: 16, top: 52, bottom: 56, containLabel: true },
-    // 框选放大: 弹窗在图上按住拖动选出时间段, 松开后按该时间段重新查询(粒度随之变细)
     toolbox: { show: false, feature: { brush: { type: ['lineX'] } } },
-    brush: {
-      xAxisIndex: 0, brushType: 'lineX', brushMode: 'single', transformable: false, throttleType: 'debounce',
-      brushStyle: { borderWidth: 1, color: 'rgba(99,102,241,.12)', borderColor: 'rgba(99,102,241,.6)' },
-      outOfBrush: { colorAlpha: 1 },
-    },
-    dataZoom: [{
-      type: 'slider', height: 20, bottom: 8, borderColor: 'transparent', backgroundColor: '#f1f5f9',
-      fillerColor: 'rgba(99,102,241,.15)', handleStyle: { color: palette.primary2 }, realtime: false, throttle: 100, filterMode: 'none',
-    }],
+    ...(compact || slider ? {} : {
+      brush: {
+        xAxisIndex: 0, brushType: 'lineX', brushMode: 'single', transformable: false, throttleType: 'debounce',
+        brushStyle: { borderWidth: 1, color: 'rgba(0,135,58,.12)', borderColor: 'rgba(0,135,58,.6)' }, outOfBrush: { colorAlpha: 1 },
+      },
+    }),
+    ...(slider ? {
+      dataZoom: [{
+        type: 'slider', height: 20, bottom: 4, borderColor: 'transparent', backgroundColor: '#f0f1f3', showDataShadow: false,
+        fillerColor: 'rgba(0,135,58,.15)', handleStyle: { color: palette.primary2 }, moveHandleStyle: { color: '#bbdfca' },
+        realtime: false, throttle: 100, filterMode: 'none',
+      }],
+    } : {}),
     xAxis: {
-      data: (d && d.lastcheck) || [], boundaryGap: false, axisLine: { lineStyle: { color: palette.border } },
-      axisLabel: { color: palette.text3, fontSize: 11, hideOverlap: true, margin: 8, showMinLabel: true, showMaxLabel: true, alignMinLabel: 'left', alignMaxLabel: 'right', formatter: shortLabel },
-      axisTick: { show: false },
+      type: 'category', data: lastcheck, boundaryGap: false, axisLine: { show: false }, axisTick: { show: false },
+      axisLabel: { color: palette.text3, fontSize: fs, margin: 10, interval: evenTicks(lastcheck.length, compact ? 3 : 5), showMinLabel: true, showMaxLabel: true, alignMinLabel: 'left', alignMaxLabel: 'right', formatter: shortLabel },
     },
     yAxis: [
-      {
-        type: 'value', name: '延迟(ms)', min: 0, scale: false, position: 'left', nameTextStyle: { color: palette.text3 },
-        axisLabel: { color: palette.text3, fontSize: 11, hideOverlap: true, formatter: fmtChartVal }, splitLine: { lineStyle: { color: '#f1f5f9' } },
-      },
-      {
-        type: 'value', name: '丢包率(%)', min: 0, max: 100, position: 'right', nameTextStyle: { color: palette.text3 },
-        axisLabel: { formatter: (v) => fmtLossPct(v), color: palette.text3, fontSize: 11, hideOverlap: true }, splitLine: { show: false },
-      },
+      { type: 'value', min, max, splitNumber: compact ? 2 : 4, axisLabel: { color: palette.text3, fontSize: fs, hideOverlap: true, showMinLabel: false, showMaxLabel: false, formatter: (v) => String(Number(v.toFixed(2))) }, splitLine: { lineStyle: { color: '#f0f1f3' } } },
+      // 丢包柱只占下方三分之一; 只标 0~峰值档位的刻度
+      { type: 'value', min: 0, max: lossMax * 3, interval: lossMax, show: peak > 0, axisLabel: { color: palette.text3, fontSize: fs, formatter: (v) => (v === lossMax ? `丢包\n${v}%` : '') }, axisLine: { show: false }, axisTick: { show: false }, splitLine: { show: false } },
     ],
-    series: [
-      line('最大延迟', '#a5b4fc', { areaStyle: { opacity: 0.12 }, lineStyle: { width: 1.2 }, data: bridged(d && d.maxdelay) }),
-      line('最小延迟', '#c4b5fd', { areaStyle: { opacity: 0.12 }, lineStyle: { width: 1.2 }, data: bridged(d && d.mindelay) }),
-      line('平均延迟', palette.primary2, { lineStyle: { width: 2.2 }, areaStyle: gradient(0.3), data: bridged(d && d.avgdelay) }),
-      line('丢包率', '#f43f5e', { yAxisIndex: 1, smooth: false, lineStyle: { width: 1.8, type: 'dashed' }, data: bridged(d && d.losspk) }),
-      line('抖动', palette.yellow, { lineStyle: { width: 1.6 }, data: bridged((d && d.jitter) || []) }),
-    ],
+    series: list.map((s, i) => (s.kind === 'loss'
+      ? { name: s.name, type: 'bar', yAxisIndex: 1, data: s.values, barMinWidth: 1, barMaxWidth: 6, barGap: '-100%', itemStyle: { color: s.color, opacity: 0.85 } }
+      : {
+        name: s.name, type: 'line', data: s.values, showSymbol: false, connectNulls: false, emphasis: { disabled: true },
+        itemStyle: { color: s.color },
+        // 两个方向数值相同时会完全重叠: 反向画成垫在下面的宽浅线, 两条都看得见
+        lineStyle: s.under ? { width: 4, opacity: 0.4 } : { width: 1.6 }, z: s.under ? 2 : 3,
+        ...(i === 0 && baseline > 0 ? {
+          markLine: {
+            silent: true, symbol: 'none', lineStyle: { color: palette.text3, type: 'dashed', width: 1 },
+            label: { formatter: '基线', position: 'insideStartTop', color: palette.text3, fontSize: 10 }, data: [{ yAxis: baseline }],
+          },
+        } : {}),
+      })),
   };
 }
 

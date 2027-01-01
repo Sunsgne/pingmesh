@@ -94,7 +94,9 @@ export default function Users({ user, isAdmin }) {
   const [dialog, setDialog] = useState({ open: false, editing: null });
 
   const load = () => {
-    getJSON('/api/user/list.json').then((res) => setUsers(res.users || [])).catch(() => {});
+    getJSON('/api/user/list.json')
+      .then((res) => setUsers(res.users || []))
+      .catch(() => toast('获取用户列表失败', 'err'));
   };
   useEffect(() => { if (isAdmin) load(); }, [isAdmin]); // eslint-disable-line react-hooks/exhaustive-deps
 

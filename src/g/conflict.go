@@ -111,13 +111,30 @@ func diffSections(a, b *Config) []string {
 	return out
 }
 
-// checkOverwrite 在采纳 remote 前调用(已持 CfgLock): 本节点最后一次修改将被覆盖时备份并记录
-func checkOverwrite(local *Config, remote *Config) {
+// endpointHasAddr 判断 endpoint(形如 host 或 host:port)的主机是否等于 addr。
+// 纯函数, 不触碰 CfgLock, 供持写锁的调用方安全使用。
+func endpointHasAddr(ep, addr string) bool {
+	ep = strings.TrimSpace(ep)
+	addr = strings.TrimSpace(addr)
+	if ep == "" || addr == "" {
+		return false
+	}
+	host := ep
+	if i := strings.LastIndex(ep, ":"); i >= 0 {
+		host = ep[:i]
+	}
+	return host == addr
+}
+
+// checkOverwrite 在采纳 remote 前调用(已持 CfgLock.Lock): 本节点最后一次修改将被覆盖时备份并记录。
+// 调用方已持写锁, 这里禁止再调用任何会获取 CfgLock 的函数(RWMutex 非可重入, 否则整个配置子系统死锁)。
+// selfAddr 由调用方在持锁状态下取出传入, 替代会再次加读锁的 IsSelfEndpoint。
+func checkOverwrite(local *Config, remote *Config, selfAddr string) {
 	if local.Mode == nil || remote.Mode == nil {
 		return
 	}
 	localBy := local.Mode["EpochBy"]
-	if localBy == "" || !IsSelfEndpoint(localBy) {
+	if localBy == "" || !endpointHasAddr(localBy, selfAddr) {
 		return // 本地版本不是本节点改的, 由修改它的节点负责发现冲突
 	}
 	if e, _ := strconv.ParseInt(local.Mode["Epoch"], 10, 64); e <= 0 {

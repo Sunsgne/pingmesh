@@ -117,8 +117,28 @@ export default function AlertTab({ cfg, form, setF, toast, confirm, onChanged })
     toast('已从工作副本删除，记得点击「保存配置」', 'ok');
   };
 
+  const masterOn = form.alertenabled !== false;
   return (
     <Box sx={{ display: 'grid', gap: 2, gridTemplateColumns: '380px 1fr', alignItems: 'start', '@media (max-width:900px)': { gridTemplateColumns: '1fr' } }}>
+      <Box sx={{
+        gridColumn: '1 / -1', p: '14px 16px', borderRadius: 2.5,
+        border: `1px solid ${masterOn ? '#bbf7d0' : '#fecaca'}`,
+        bgcolor: masterOn ? '#f0fdf4' : '#fef2f2',
+        display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 2, flexWrap: 'wrap',
+      }}>
+        <Box sx={{ minWidth: 0, flex: '1 1 260px' }}>
+          <Box sx={{ display: 'flex', alignItems: 'center', gap: 1, flexWrap: 'wrap' }}>
+            <Typography sx={{ fontSize: 14.5, fontWeight: 700, color: palette.text }}>告警通知总开关</Typography>
+            <Badge tone={masterOn ? 'green' : 'red'} dot>{masterOn ? '已开启' : '已暂停'}</Badge>
+          </Box>
+          <Typography sx={{ fontSize: 12.5, color: palette.text2, mt: 0.5 }}>
+            {masterOn
+              ? '当前正常向下方已启用的邮件与告警通道推送故障与恢复通知；也可在「报警记录」页一键暂停或恢复。'
+              : '全局通知已暂停：故障检测与报警记录照常留痕，下方所有邮件和通道均不对外推送（单通道开关保持不变，仍可点击「测试」验证通道）。'}
+          </Typography>
+        </Box>
+        <SwBlock mt={0} checked={masterOn} onChange={(v) => setF('alertenabled', v)} label={masterOn ? '总开关：开' : '总开关：关'} />
+      </Box>
       <Box sx={{ minWidth: 0 }}>
         <Typography component="h3" sx={{ fontSize: 14.5, fontWeight: 600, mb: '14px' }}>邮件通知 (SMTP)</Typography>
         <Field label="邮件服务商（一键填充服务器配置）" hint={presetHint ? '💡 ' + presetHint : ''}>
@@ -144,6 +164,15 @@ export default function AlertTab({ cfg, form, setF, toast, confirm, onChanged })
           hint={<>故障持续未恢复时定期再提醒；<b>确认后暂停提醒 24 小时</b>，到期仍未恢复则继续提醒（恢复后自动重置）。屏蔽到期仍异常会自动补一条通知</>}>
           <NSelect value={form.remindmin} onChange={(v) => setF('remindmin', v)} options={REMIND} />
         </Field>
+        <Box sx={{ mt: 2, p: 1.5, borderRadius: 2, bgcolor: '#f8fafc', border: `1px solid ${palette.border}` }}>
+          <Typography sx={{ fontSize: 13.5, fontWeight: 700, mb: 1 }}>探测敏感度与告警抗噪策略</Typography>
+          <Field label="尾部持续性防抖（推荐开启）" hint="窗口内最近一次采样已回归正常时自动抑制噪音告警，大幅削减瞬时 1~2 丢包误报">
+            <SwBlock mt={0} checked={form.alertsustain} onChange={(v) => setF('alertsustain', v)} label="开启持续性防抖" />
+          </Field>
+          <Field sx={{ mb: 0 }} label="P2 轻度警告是否 @所有人" hint="关闭时：单链路轻度丢包 (<5%) 照常发卡片但不 @all；P1 严重故障、节点级故障与探针离线始终 @all">
+            <SwBlock mt={0} checked={form.mentionwarn} onChange={(v) => setF('mentionwarn', v)} label="P2 警告也 @all" />
+          </Field>
+        </Box>
       </Box>
       <Box sx={{ minWidth: 0 }}>
         <Box sx={{ ...flexRow, mb: 2 }}>

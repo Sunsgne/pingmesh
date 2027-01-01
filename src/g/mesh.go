@@ -2,9 +2,14 @@ package g
 
 import "strings"
 
-// 新节点加入时的默认报警阈值
+// 新节点加入时的默认报警阈值（专线分级动态策略）：
+//   Thdavgdelay 绝对延迟上限(ms) —— 长途链路的硬顶，越过即异常
+//   Thdriseprct 相对基线涨幅(%)  —— 延迟 ≥ 近24h基线×(1+涨幅/100) 即异常，让本地/低延迟专线按自身常态判定
+//   Thdloss     丢包率上限(%)
+//   Thdchecksec 回看窗口(秒) / Thdoccnum 窗口内超标采样达到该次数才告警（抗抖动）
 var defaultTopoRule = map[string]string{
 	"Thdavgdelay": "200",
+	"Thdriseprct": "80",
 	"Thdchecksec": "900",
 	"Thdloss":     "30",
 	"Thdoccnum":   "3",

@@ -38,6 +38,9 @@ func isWriteRequest(r *http.Request) bool {
 		a := r.URL.Query().Get("action")
 		return a == "add" || a == "del"
 	}
+	if r.URL.Path == "/api/alert/switch.json" {
+		return r.Method == http.MethodPost
+	}
 	return crossSiteWritePaths[r.URL.Path]
 }
 

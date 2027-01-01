@@ -4,7 +4,6 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
-	"net/http"
 	"net/url"
 	"strconv"
 	"strings"
@@ -25,7 +24,9 @@ type clusterPeerInfo struct {
 	EpochBy   string `json:"epochby"`
 	Mode      string `json:"mode"`
 	Acting    bool   `json:"acting"`
-	UserRev   int64  `json:"userrev"` // 用户数据版本(账户密码随主同步的 LWW 依据)
+	UserRev   int64  `json:"userrev"`  // 用户数据版本(账户密码随主同步的 LWW 依据)
+	AlertRev  int64  `json:"alertrev"` // 主节点告警事件与全局屏蔽状态版本
+	Commit    string `json:"commit"`   // 构建提交哈希(便于集群视图识别版本漂移)
 	// Legacy: 节点 HTTP 可达但不支持集群接口(旧版本二进制/未互信),
 	// 滚动升级期间视为"在线但不参与容灾", 避免误判离线触发接管。
 	Legacy bool `json:"-"`
@@ -37,8 +38,8 @@ type clusterPeerInfo struct {
 func probeClusterInfo(endpoint string, timeout time.Duration) (clusterPeerInfo, bool) {
 	info := clusterPeerInfo{Endpoint: endpoint}
 	url := "http://" + endpoint + "/api/clusterinfo.json"
-	client := http.Client{Timeout: timeout}
-	resp, err := client.Get(g.SignURL(url, g.Cfg.Password))
+	client := g.NewHTTPClient(timeout)
+	resp, err := client.Get(g.SignURL(url, g.GetPassword()))
 	if err != nil {
 		return info, false
 	}
@@ -74,10 +75,14 @@ func ClusterSync() {
 		}
 	}
 	// 无候选且非 cloud 模式: 单机独立运行, 本节点即权威主节点
+	g.CfgLock.RLock()
+	modeType := g.Cfg.Mode["Type"]
+	modeEndpoint := g.Cfg.Mode["Endpoint"]
+	g.CfgLock.RUnlock()
 	if len(others) == 0 {
-		if g.Cfg.Mode["Type"] == "cloud" && g.Cfg.Mode["Endpoint"] != "" {
+		if modeType == "cloud" && modeEndpoint != "" {
 			// cloud 模式但候选列表只有自己(配置尚未带 Master 列表): 退回原始 Endpoint 同步
-			syncFromEndpoint(g.Cfg.Mode["Endpoint"])
+			syncFromEndpoint(modeEndpoint)
 		}
 		g.SetActingMaster(true)
 		return
@@ -86,30 +91,42 @@ func ClusterSync() {
 	// 并发探测其他候选(限流, 避免大集群瞬时压力)
 	infos := probeAll(others, 4*time.Second)
 
-	// 选举代理主节点: 候选列表中优先级最高且可达者(自己始终视为可达)
+	// 选举代理主节点:
+	//   - Quorum 模式(默认): 由 QuorumTick() 按法定多数任期租约唯一裁决 SetActingMaster, 避免分区双主脑裂;
+	//   - Legacy 模式(PINGMESH_ELECTION_MODE=legacy): 保留旧优先级主备逻辑(便于回归对比与紧急回退)。
 	acting := ""
-	for _, ep := range candidates {
-		if g.IsSelfEndpoint(ep) {
-			acting = ep
-			break
+	selfActing := g.IsActingMaster()
+	if g.QuorumEnabled() {
+		es := g.GetElectionSnapshot()
+		if es.Leader != "" {
+			acting = es.Leader
 		}
-		if _, ok := infos[ep]; ok {
-			acting = ep
-			break
+		selfActing = g.IsActingMaster()
+	} else {
+		for _, ep := range candidates {
+			if g.IsSelfEndpoint(ep) {
+				acting = ep
+				break
+			}
+			if _, ok := infos[ep]; ok {
+				acting = ep
+				break
+			}
 		}
+		selfActing = acting == "" || g.IsSelfEndpoint(acting)
+		// 防抖: 备选节点要连续 2 轮都探测不到更高优先级的主节点才接管, 单次探测超时不切主
+		// (切主后新主节点没有告警状态, 会把进行中的故障全部重发一遍)。优先级最高的节点自身立即生效。
+		if selfActing && !g.IsActingMaster() && len(candidates) > 0 && !g.IsSelfEndpoint(candidates[0]) {
+			takeoverStreak++
+			if takeoverStreak < 2 {
+				selfActing = false
+			}
+		} else if !selfActing {
+			takeoverStreak = 0
+		}
+		g.SetActingMaster(selfActing)
+		g.SetElectionMeta("legacy", len(candidates)/2+1, len(infos)+1)
 	}
-	selfActing := acting == "" || g.IsSelfEndpoint(acting)
-	// 防抖: 备选节点要连续 2 轮都探测不到更高优先级的主节点才接管, 单次探测超时不切主
-	// (切主后新主节点没有告警状态, 会把进行中的故障全部重发一遍)。优先级最高的节点自身立即生效。
-	if selfActing && !g.IsActingMaster() && len(candidates) > 0 && !g.IsSelfEndpoint(candidates[0]) {
-		takeoverStreak++
-		if takeoverStreak < 2 {
-			selfActing = false
-		}
-	} else if !selfActing {
-		takeoverStreak = 0
-	}
-	g.SetActingMaster(selfActing)
 
 	// LWW: 在可达候选中挑选最新配置源(旧版本节点无纪元概念, 不作为同步源)
 	local := g.LocalVersion()
@@ -129,7 +146,7 @@ func ClusterSync() {
 		seelog.Info("[func:ClusterSync] adopting fresher config from ", bestEp,
 			" (epoch ", best.Epoch, " > local ", local.Epoch, ")")
 		syncFromEndpoint("http://" + bestEp + "/api/config.json")
-	} else if g.Cfg.Mode["Type"] == "cloud" {
+	} else if modeType == "cloud" {
 		// Agent 在 MasterAuto 下会探测大量节点; 高负载时互探可能全部超时,
 		// 导致 LWW 选不出同步源。此时仍向 Mode.Endpoint(主节点) 兜底拉取。
 		tryCloudEndpointSync(local)
@@ -157,14 +174,61 @@ func ClusterSync() {
 			" (rev ", bestURev, " > local ", localURev, ")")
 		SyncUsersFrom(bestUEp, false)
 	}
+	// 同步告警事件与全局屏蔽：主备控制节点之间保持热备一致，切主后不丢未恢复事件与屏蔽规则
+	if !selfActing && acting != "" {
+		if info, ok := infos[acting]; ok && !info.Legacy {
+			// 主节点 alertrev 变更、或备机刚启动尚未拉取过时同步一次
+			if info.AlertRev != AlertStateRev() || !alertStateSynced {
+				if err := SyncAlertStateFrom(acting); err == nil {
+					alertStateSynced = true
+				}
+			}
+		}
+	}
+}
+
+var alertStateSynced bool
+
+// SyncAlertStateFrom 从代理主节点加密拉取报警事件与全局屏蔽，供备机无缝容灾接管。
+func SyncAlertStateFrom(endpoint string) error {
+	u := "http://" + endpoint + "/api/cluster/alertstate.json"
+	client := g.NewHTTPClient(6 * time.Second)
+	pwd := g.GetPassword()
+	resp, err := client.Get(g.SignURL(u, pwd))
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != 200 {
+		return errors.New("alertstate sync: status " + strconv.Itoa(resp.StatusCode))
+	}
+	body, _ := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
+	if !g.IsEncryptedPayload(body) {
+		return errors.New("alertstate sync: payload not encrypted")
+	}
+	plain, err := g.DecryptPayload(body, pwd)
+	if err != nil {
+		return err
+	}
+	var payload AlertStatePayload
+	if err := json.Unmarshal(plain, &payload); err != nil {
+		return err
+	}
+	if err := ApplyAlertState(payload); err != nil {
+		seelog.Error("[func:SyncAlertStateFrom] apply failed: ", err)
+		return err
+	}
+	seelog.Debug("[func:SyncAlertStateFrom] synced alert state from ", endpoint, " (events=", len(payload.Events), ", mutes=", len(payload.Mutes), ", rev=", payload.Rev, ")")
+	return nil
 }
 
 // SyncUsersFrom 从指定节点拉取完整用户表(签名请求 + AES-256-GCM 加密传输)。
 // force=true 时无视版本号直接采纳(节点初次 join 时以主节点为准)。
 func SyncUsersFrom(endpoint string, force bool) error {
 	url := "http://" + endpoint + "/api/users.json"
-	client := http.Client{Timeout: 6 * time.Second}
-	resp, err := client.Get(g.SignURL(url, g.Cfg.Password))
+	client := g.NewHTTPClient(6 * time.Second)
+	pwd := g.GetPassword()
+	resp, err := client.Get(g.SignURL(url, pwd))
 	if err != nil {
 		seelog.Error("[func:SyncUsersFrom] pull users from ", endpoint, " failed: ", err)
 		return err
@@ -180,7 +244,7 @@ func SyncUsersFrom(endpoint string, force bool) error {
 		seelog.Error("[func:SyncUsersFrom] ", endpoint, " returned non-encrypted payload, reject")
 		return errors.New("users sync: payload not encrypted")
 	}
-	plain, err := g.DecryptPayload(body, g.Cfg.Password)
+	plain, err := g.DecryptPayload(body, pwd)
 	if err != nil {
 		seelog.Error("[func:SyncUsersFrom] decrypt failed (token mismatch?): ", err)
 		return err
@@ -309,6 +373,7 @@ type ClusterNode struct {
 	Epoch     int64  `json:"epoch"`
 	EpochTime string `json:"epochtime"`
 	Mode      string `json:"mode"`
+	Commit    string `json:"commit"`
 	Online    bool   `json:"online"`
 	Self      bool   `json:"self"`
 	Acting    bool   `json:"acting"`    // 该节点自报为代理主节点
@@ -321,6 +386,15 @@ type ClusterNode struct {
 // 供「集群容灾」页面展示当前主节点、备选、各节点在线与配置版本是否收敛。
 func ClusterStatus() map[string]interface{} {
 	candidates := g.MasterList()
+	netMap := g.SnapshotNetwork()
+	g.CfgLock.RLock()
+	cfgPort := g.Cfg.Port
+	cfgAddr := g.Cfg.Addr
+	cfgName := g.Cfg.Name
+	cfgModeType := g.Cfg.Mode["Type"]
+	cfgStandbys := g.Cfg.Mode["Standbys"]
+	g.CfgLock.RUnlock()
+
 	prio := map[string]int{}
 	for i, ep := range candidates {
 		if _, ok := prio[ep]; !ok {
@@ -334,8 +408,8 @@ func ClusterStatus() map[string]interface{} {
 			targetSet[ep] = true
 		}
 	}
-	for addr, m := range g.Cfg.Network {
-		ep := addr + ":" + itoa(g.Cfg.Port)
+	for addr, m := range netMap {
+		ep := addr + ":" + itoa(cfgPort)
 		if m.Pingmesh && !g.IsSelfEndpoint(ep) {
 			targetSet[ep] = true
 		}
@@ -356,12 +430,12 @@ func ClusterStatus() map[string]interface{} {
 		selfPrio = p
 	}
 	selfTable := ""
-	if m, ok := g.Cfg.Network[g.Cfg.Addr]; ok {
+	if m, ok := netMap[cfgAddr]; ok {
 		selfTable = m.Name
 	}
 	nodes = append(nodes, ClusterNode{
-		Endpoint: selfEp, Addr: g.Cfg.Addr, Name: nodeDisplayName(selfTable, g.Cfg.Name),
-		Epoch: local.Epoch, EpochTime: local.Time, Mode: g.Cfg.Mode["Type"],
+		Endpoint: selfEp, Addr: cfgAddr, Name: nodeDisplayName(selfTable, cfgName),
+		Epoch: local.Epoch, EpochTime: local.Time, Mode: cfgModeType, Commit: g.BuildCommit,
 		Online: true, Self: true, Acting: g.IsActingMaster(),
 		Candidate: selfPrio >= 0, Priority: selfPrio,
 	})
@@ -378,7 +452,7 @@ func ClusterStatus() map[string]interface{} {
 		}
 		n.Addr = host
 		tableName := ""
-		if m, ok := g.Cfg.Network[host]; ok {
+		if m, ok := netMap[host]; ok {
 			tableName = m.Name
 		}
 		reported := ""
@@ -388,6 +462,7 @@ func ClusterStatus() map[string]interface{} {
 			n.Epoch = info.Epoch
 			n.EpochTime = info.EpochTime
 			n.Mode = info.Mode
+			n.Commit = info.Commit
 			n.Acting = info.Acting
 			reported = info.Name
 		}
@@ -395,16 +470,30 @@ func ClusterStatus() map[string]interface{} {
 		nodes = append(nodes, n)
 	}
 
-	// 推导集群层面的代理主节点(优先级最高且在线者)
+	// 推导集群层面的代理主节点: Quorum 模式优先展示当前实际持租约的领导者
 	actingEp := ""
-	for _, ep := range candidates {
-		if g.IsSelfEndpoint(ep) {
-			actingEp = ep
-			break
+	es := g.GetElectionSnapshot()
+	if g.QuorumEnabled() {
+		for _, n := range nodes {
+			if n.Online && n.Acting {
+				actingEp = n.Endpoint
+				break
+			}
 		}
-		if _, ok := infos[ep]; ok {
-			actingEp = ep
-			break
+		if actingEp == "" && es.Leader != "" {
+			actingEp = es.Leader
+		}
+	}
+	if actingEp == "" {
+		for _, ep := range candidates {
+			if g.IsSelfEndpoint(ep) {
+				actingEp = ep
+				break
+			}
+			if _, ok := infos[ep]; ok {
+				actingEp = ep
+				break
+			}
 		}
 	}
 	// 收敛判定: 在线节点纪元是否一致(旧版本节点无纪元概念, 不参与判定)
@@ -428,16 +517,116 @@ func ClusterStatus() map[string]interface{} {
 	}
 
 	return map[string]interface{}{
-		"status":     "true",
-		"self":       selfEp,
-		"acting":     actingEp,
-		"masterauto": g.MasterAutoEnabled(),
-		"primary":    g.MasterEndpoint(),
-		"standbys":   g.Cfg.Mode["Standbys"],
-		"maxepoch":   maxEpoch,
-		"converged":  converged,
-		"nodes":      nodes,
+		"status":        "true",
+		"self":          selfEp,
+		"acting":        actingEp,
+		"election_mode": es.Mode,
+		"term":          es.Term,
+		"quorum_size":   es.QuorumSize,
+		"quorum_acks":   es.LastAcks,
+		"masterauto":    g.MasterAutoEnabled(),
+		"primary":       g.MasterEndpoint(),
+		"standbys":      cfgStandbys,
+		"maxepoch":      maxEpoch,
+		"converged":     converged,
+		"nodes":         nodes,
 	}
+}
+
+var (
+	syncNowMu      sync.Mutex
+	syncNowRunning bool
+	syncNowPending bool
+)
+
+// TriggerSyncNow 供 Push-on-Write 收到通知后立即异步触发一次 ClusterSync，
+// 内置单飞合流（运行期间再收到多次触发仅补跑一次），防止同步风暴。
+func TriggerSyncNow() {
+	syncNowMu.Lock()
+	if syncNowRunning {
+		syncNowPending = true
+		syncNowMu.Unlock()
+		return
+	}
+	syncNowRunning = true
+	syncNowMu.Unlock()
+	go func() {
+		for {
+			ClusterSync()
+			syncNowMu.Lock()
+			if !syncNowPending {
+				syncNowRunning = false
+				syncNowMu.Unlock()
+				return
+			}
+			syncNowPending = false
+			syncNowMu.Unlock()
+		}
+	}()
+}
+
+// ClusterPeerEndpoints 返回当前配置中除本机外的全部候选 + Mesh 节点地址。
+func ClusterPeerEndpoints() []string {
+	candidates := g.MasterList()
+	netMap := g.SnapshotNetwork()
+	g.CfgLock.RLock()
+	cfgPort := g.Cfg.Port
+	g.CfgLock.RUnlock()
+	seen := map[string]bool{}
+	var targets []string
+	add := func(ep string) {
+		if ep == "" || g.IsSelfEndpoint(ep) || seen[ep] {
+			return
+		}
+		seen[ep] = true
+		targets = append(targets, ep)
+	}
+	for _, ep := range candidates {
+		add(ep)
+	}
+	for addr, m := range netMap {
+		if m.Pingmesh && addr != "" {
+			add(addr + ":" + itoa(cfgPort))
+		}
+	}
+	return targets
+}
+
+// BroadcastSyncNow 配置或策略在主节点变更后立即向所有其他节点推送同步信号，
+// 将配置全网收敛耗时从 60s 周期拉取降至 1~2s；周期拉取继续作为兜底。
+func BroadcastSyncNow() (okCount int, total int) {
+	targets := ClusterPeerEndpoints()
+	total = len(targets)
+	if total == 0 {
+		return 0, 0
+	}
+	client := g.NewHTTPClient(3 * time.Second)
+	sem := make(chan struct{}, 8)
+	var wg sync.WaitGroup
+	var mu sync.Mutex
+	for _, ep := range targets {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(endpoint string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			u := g.SignURL("http://"+endpoint+"/api/cluster/sync-now.json", g.GetPassword())
+			resp, err := client.Post(u, "application/x-www-form-urlencoded", nil)
+			if err != nil {
+				return
+			}
+			io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+			resp.Body.Close()
+			if resp.StatusCode == 200 {
+				mu.Lock()
+				okCount++
+				mu.Unlock()
+			}
+		}(ep)
+	}
+	wg.Wait()
+	seelog.Infof("[func:BroadcastSyncNow] notified %d/%d peers to sync immediately", okCount, total)
+	return okCount, total
 }
 
 func itoa(n int) string { return strconv.Itoa(n) }

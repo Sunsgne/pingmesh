@@ -17,6 +17,7 @@ fi
 
 INSTALL_DIR='/opt/pingmesh'
 BINARY="${BINARY:-/tmp/pingmesh-bin.gz}"
+PMPROBE="${PMPROBE:-}"
 
 info()  { echo -e "\033[32m[upgrade-int]\033[0m $*"; }
 err()   { echo -e "\033[31m[upgrade-int]\033[0m $*"; }
@@ -35,6 +36,12 @@ upgrade_agent() {
   SSHPASS="$PASSWORD" sshpass -e scp -o StrictHostKeyChecking=accept-new -P "$port" "$BINARY" "root@${host}:/tmp/pingmesh-upgrade.gz" || {
     err "  scp 失败, 跳过 ${name}"; return 1
   }
+  # 探测引擎 pmprobe 一并下发(存在时); Agent 侧安装到 INSTALL_DIR 并赋 cap_net_raw
+  if [[ -n "$PMPROBE" && -f "$PMPROBE" ]]; then
+    SSHPASS="$PASSWORD" sshpass -e scp -o StrictHostKeyChecking=accept-new -P "$port" "$PMPROBE" "root@${host}:/tmp/pmprobe-upgrade" || {
+      err "  pmprobe scp 失败, 跳过 ${name}"; return 1
+    }
+  fi
   ssh_run "$host" "$port" "DIR=${INSTALL_DIR} bash -s" <<'REMOTE'
 set -e
 if [ ! -d "$DIR" ] || [ ! -f "$DIR/pingmesh" ]; then
@@ -49,6 +56,13 @@ chmod 755 "$DIR/pingmesh.new"
 setcap cap_net_raw+ep "$DIR/pingmesh.new" 2>/dev/null || true
 mv -f "$DIR/pingmesh.new" "$DIR/pingmesh"
 rm -f /tmp/pingmesh-upgrade.gz
+# 探测引擎: 原子安装 + cap_net_raw(systemd 以 AmbientCapabilities 运行, 子进程继承; file-cap 作兜底)
+if [ -f /tmp/pmprobe-upgrade ]; then
+  install -m 755 /tmp/pmprobe-upgrade "$DIR/pmprobe.new"
+  setcap cap_net_raw+ep "$DIR/pmprobe.new" 2>/dev/null || true
+  mv -f "$DIR/pmprobe.new" "$DIR/pmprobe"
+  rm -f /tmp/pmprobe-upgrade
+fi
 systemctl start pingmesh
 # 必须是本服务自己在监听 8899: 若端口被残留进程/容器占着, healthz 会由它应答, 真正的 Agent 却在崩溃重启
 for i in $(seq 1 10); do

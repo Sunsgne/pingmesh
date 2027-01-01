@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"net/http"
 	"strconv"
 	"strings"
@@ -32,6 +33,85 @@ type PingmeshRow struct {
 	Cells    map[string]PingmeshCell `json:"cells"`
 }
 
+// localPingmeshRow 查询本节点在指定窗口内的 Pingmesh 行统计，供 /api/pingmesh.json 与 BFF 聚合端点共享。
+func localPingmeshRow(ctx context.Context, mins int, startStr, endStr string) PingmeshRow {
+	if mins <= 0 || mins > 30*24*60 {
+		mins = 15
+	}
+	timeStartStr := time.Unix(time.Now().Unix()-int64(mins)*60, 0).Format("2006-01-02 15:04")
+	timeEndStr := time.Now().Format("2006-01-02 15:04")
+	if startStr != "" && endStr != "" {
+		if s, err := time.Parse("2006-01-02 15:04", startStr); err == nil {
+			if e, err2 := time.Parse("2006-01-02 15:04", endStr); err2 == nil && e.After(s) {
+				if e.Sub(s) > 31*24*time.Hour {
+					s = e.Add(-31 * 24 * time.Hour)
+				}
+				timeStartStr = s.Format("2006-01-02 15:04")
+				timeEndStr = e.Format("2006-01-02 15:04")
+				mins = int(e.Sub(s).Minutes())
+			}
+		}
+	}
+	self := g.SnapshotSelfCfg()
+	g.CfgLock.RLock()
+	fromAddr, fromName := g.Cfg.Addr, g.Cfg.Name
+	g.CfgLock.RUnlock()
+	row := PingmeshRow{
+		From:     fromAddr,
+		FromName: fromName,
+		Mins:     mins,
+		Targets:  []string{},
+		Cells:    map[string]PingmeshCell{},
+	}
+	if self.Ping != nil {
+		row.Targets = append([]string(nil), self.Ping...)
+	}
+	args := make([]interface{}, 0, len(row.Targets)+2)
+	for _, t := range row.Targets {
+		args = append(args, t)
+	}
+	args = append(args, timeStartStr, timeEndStr)
+	in := strings.TrimSuffix(strings.Repeat("?,", len(row.Targets)), ",")
+	querySql := "select target, ifnull(avg(case when losspk < 100 then avgdelay end),0), ifnull(max(case when losspk < 100 then maxdelay end),0), ifnull(min(case when losspk < 100 then (case when mindelay < 0 then 0 else mindelay end) end),0), ifnull(avg(losspk),0), ifnull(avg(ifnull(jitter,0)),0), max(logtime), count(1) from pinglog where target in (" + in + ") and logtime >= ? and logtime <= ? group by target"
+	if mins >= 360 && g.RollupCovers(timeStartStr) {
+		querySql = "select target, ifnull(sum(sum_avg)/nullif(sum(n_ok),0),0), ifnull(max(max_max),0), ifnull(min(min_min),0), ifnull(sum(sum_loss)/sum(n),0), ifnull(sum(sum_jit)/sum(n),0), max(bucket), sum(n) from pinglog_5m where target in (" + in + ") and bucket >= ? and bucket <= ? group by target"
+	}
+	if len(row.Targets) == 0 {
+		querySql = "select '', 0, 0, 0, 0, 0, '', 0 where 0"
+		args = nil
+	}
+	if g.Db != nil {
+		rows, err := g.Db.QueryContext(ctx, querySql, args...)
+		if err != nil {
+			seelog.Error("[func:/api/pingmesh.json] Query ", err)
+		} else {
+			for rows.Next() {
+				var target string
+				c := PingmeshCell{}
+				if err := rows.Scan(&target, &c.AvgDelay, &c.MaxDelay, &c.MinDelay, &c.Loss, &c.Jitter, &c.LastCheck, &c.Points); err != nil {
+					seelog.Error("[func:/api/pingmesh.json] Rows ", err)
+					continue
+				}
+				row.Cells[target] = c
+			}
+			rows.Close()
+		}
+	}
+	for target, base := range baselines24h() {
+		if c, ok := row.Cells[target]; ok {
+			c.Baseline = base
+			row.Cells[target] = c
+		}
+	}
+	for t, c := range row.Cells {
+		if c.Baseline <= 0 && c.AvgDelay > 0 && c.Loss < 100 {
+			c.Baseline = c.AvgDelay
+			row.Cells[t] = c
+		}
+	}
+	return row
+}
+
 func configPingmeshRoutes() {
 
 	// Pingmesh行数据API: 返回本节点最近N分钟对各监测目标的聚合指标
@@ -47,79 +127,7 @@ func configPingmeshRoutes() {
 				mins = m
 			}
 		}
-		// 支持自定义起止时间(格式 2006-01-02 15:04), 优先于 mins
-		timeStartStr := time.Unix(time.Now().Unix()-int64(mins)*60, 0).Format("2006-01-02 15:04")
-		timeEndStr := time.Now().Format("2006-01-02 15:04")
-		if len(r.Form["start"]) > 0 && len(r.Form["end"]) > 0 {
-			if s, err := time.Parse("2006-01-02 15:04", r.Form["start"][0]); err == nil {
-				if e, err2 := time.Parse("2006-01-02 15:04", r.Form["end"][0]); err2 == nil && e.After(s) {
-					// 自定义区间最长 31 天: 更长的聚合要几十秒, 超出界面超时也白算
-					if e.Sub(s) > 31*24*time.Hour {
-						s = e.Add(-31 * 24 * time.Hour)
-					}
-					timeStartStr = s.Format("2006-01-02 15:04")
-					timeEndStr = e.Format("2006-01-02 15:04")
-					mins = int(e.Sub(s).Minutes())
-				}
-			}
-		}
-		row := PingmeshRow{
-			From:     g.Cfg.Addr,
-			FromName: g.Cfg.Name,
-			Mins:     mins,
-			Targets:  []string{},
-			Cells:    map[string]PingmeshCell{},
-		}
-		if g.SelfCfg.Ping != nil {
-			row.Targets = g.SelfCfg.Ping
-		}
-		// 按目标列表查询(主键前缀), 聚簇表上没有单独的时间索引
-		args := make([]interface{}, 0, len(row.Targets)+2)
-		for _, t := range row.Targets {
-			args = append(args, t)
-		}
-		args = append(args, timeStartStr, timeEndStr)
-		in := strings.TrimSuffix(strings.Repeat("?,", len(row.Targets)), ",")
-		// 全丢包的样本 avgdelay 记为 0, 不计入延迟均值, 否则中断期间会把延迟拉低成"更好"
-		querySql := "select target, ifnull(avg(case when losspk < 100 then avgdelay end),0), ifnull(max(case when losspk < 100 then maxdelay end),0), ifnull(min(case when losspk < 100 then (case when mindelay < 0 then 0 else mindelay end) end),0), ifnull(avg(losspk),0), ifnull(avg(ifnull(jitter,0)),0), max(logtime), count(1) from pinglog where target in (" + in + ") and logtime >= ? and logtime <= ? group by target"
-		// 6 小时以上的窗口读 5 分钟汇总表
-		if mins >= 360 && g.RollupCovers(timeStartStr) {
-			querySql = "select target, ifnull(sum(sum_avg)/nullif(sum(n_ok),0),0), ifnull(max(max_max),0), ifnull(min(min_min),0), ifnull(sum(sum_loss)/sum(n),0), ifnull(sum(sum_jit)/sum(n),0), max(bucket), sum(n) from pinglog_5m where target in (" + in + ") and bucket >= ? and bucket <= ? group by target"
-		}
-		if len(row.Targets) == 0 {
-			querySql = "select '', 0, 0, 0, 0, 0, '', 0 where 0"
-			args = nil
-		}
-		// 只读查询不加全局写锁(WAL 下读写并发安全), 避免长查询阻塞每 10 秒的入库与登录
-		rows, err := g.Db.QueryContext(r.Context(), querySql, args...)
-		if err != nil {
-			seelog.Error("[func:/api/pingmesh.json] Query ", err)
-		} else {
-			for rows.Next() {
-				var target string
-				c := PingmeshCell{}
-				if err := rows.Scan(&target, &c.AvgDelay, &c.MaxDelay, &c.MinDelay, &c.Loss, &c.Jitter, &c.LastCheck, &c.Points); err != nil {
-					seelog.Error("[func:/api/pingmesh.json] Rows ", err)
-					continue
-				}
-				row.Cells[target] = c
-			}
-			rows.Close()
-		}
-		// 近24小时基线(有效样本: 有延迟且非全丢包), 供前端按相对涨幅着色
-		for target, base := range baselines24h() {
-			if c, ok := row.Cells[target]; ok {
-				c.Baseline = base
-				row.Cells[target] = c
-			}
-		}
-		// 无历史基线时用当前窗口均值兜底 → 稳态链路显示为绿色
-		for t, c := range row.Cells {
-			if c.Baseline <= 0 && c.AvgDelay > 0 && c.Loss < 100 {
-				c.Baseline = c.AvgDelay
-				row.Cells[t] = c
-			}
-		}
+		row := localPingmeshRow(r.Context(), mins, r.FormValue("start"), r.FormValue("end"))
 		w.Header().Set("Content-Type", "application/json")
 		RenderJson(w, row)
 	})

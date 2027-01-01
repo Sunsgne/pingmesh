@@ -142,9 +142,11 @@ func takeOAuthState(token, provider string) bool {
 
 func setSessionCookie(w http.ResponseWriter, r *http.Request, username, role string) {
 	token := newToken()
+	s := &Session{Username: username, Role: role, Expire: time.Now().Add(sessionTTL)}
 	sessionsLock.Lock()
-	sessions[token] = &Session{Username: username, Role: role, Expire: time.Now().Add(sessionTTL)}
+	sessions[token] = s
 	sessionsLock.Unlock()
+	persistSession(token, s)
 	secure := requestScheme(r) == "https"
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,

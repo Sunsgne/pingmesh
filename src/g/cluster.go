@@ -59,8 +59,7 @@ func Fresher(a, b CfgVersion) bool {
 	return a.By > b.By
 }
 
-// LocalVersion 当前本地配置版本
-func LocalVersion() CfgVersion {
+func localVersionLocked() CfgVersion {
 	if Cfg.Mode == nil {
 		return CfgVersion{}
 	}
@@ -68,18 +67,26 @@ func LocalVersion() CfgVersion {
 	return CfgVersion{Epoch: e, Time: Cfg.Mode["EpochTime"], By: Cfg.Mode["EpochBy"]}
 }
 
+// LocalVersion 当前本地配置版本
+func LocalVersion() CfgVersion {
+	CfgLock.RLock()
+	v := localVersionLocked()
+	CfgLock.RUnlock()
+	return v
+}
+
 // GetEpoch 读取当前配置纪元(权威配置版本号)
 func GetEpoch() int64 {
 	return LocalVersion().Epoch
 }
 
-// BumpEpochInPlace 在给定配置上自增纪元并记录时间(权威写入时调用)。
+// BumpEpochInPlace 在给定配置上自增纪元并记录时间(权威写入时调用, 调用方需已持有 CfgLock.Lock)。
 // 取 max(本地纪元, 传入纪元) + 1, 避免并发或回环导致纪元倒退。
 func BumpEpochInPlace(c *Config) {
 	if c.Mode == nil {
 		c.Mode = map[string]string{}
 	}
-	cur := GetEpoch()
+	cur := localVersionLocked().Epoch
 	sub, _ := strconv.ParseInt(c.Mode["Epoch"], 10, 64)
 	next := cur
 	if sub > next {
@@ -93,7 +100,7 @@ func BumpEpochInPlace(c *Config) {
 	}
 	c.Mode["Epoch"] = strconv.FormatInt(next, 10)
 	c.Mode["EpochTime"] = time.Now().Format("2006-01-02 15:04:05")
-	c.Mode["EpochBy"] = SelfEndpoint()
+	c.Mode["EpochBy"] = selfEndpointLocked()
 	c.Mode["EpochHist"] = appendHist(hist, VersionID(c.Mode))
 }
 
@@ -104,13 +111,22 @@ func BumpEpoch() {
 	CfgLock.Unlock()
 }
 
+func selfEndpointLocked() string {
+	return Cfg.Addr + ":" + strconv.Itoa(Cfg.Port)
+}
+
 // SelfEndpoint 本节点对外 host:port
 func SelfEndpoint() string {
-	return Cfg.Addr + ":" + strconv.Itoa(Cfg.Port)
+	CfgLock.RLock()
+	ep := selfEndpointLocked()
+	CfgLock.RUnlock()
+	return ep
 }
 
 // MasterEndpoint 集群主节点(权威写入节点)的 host:port; 为空表示尚未确立
 func MasterEndpoint() string {
+	CfgLock.RLock()
+	defer CfgLock.RUnlock()
 	if Cfg.Mode == nil {
 		return ""
 	}
@@ -119,6 +135,8 @@ func MasterEndpoint() string {
 
 // MasterAutoEnabled 是否开启自动容灾(全节点皆为主候选)
 func MasterAutoEnabled() bool {
+	CfgLock.RLock()
+	defer CfgLock.RUnlock()
 	return Cfg.Mode != nil && Cfg.Mode["MasterAuto"] == "true"
 }
 
@@ -128,11 +146,10 @@ func IsSelfEndpoint(ep string) bool {
 	if ep == "" {
 		return false
 	}
-	host := ep
-	if i := strings.LastIndex(ep, ":"); i >= 0 {
-		host = ep[:i]
-	}
-	return host == Cfg.Addr
+	CfgLock.RLock()
+	addr := Cfg.Addr
+	CfgLock.RUnlock()
+	return endpointHasAddr(ep, addr)
 }
 
 // WebUIEnabled 本节点是否开放 Web 管理页面:
@@ -143,7 +160,10 @@ func WebUIEnabled() bool {
 	if FlagWebUI {
 		return true
 	}
-	if Cfg.Mode == nil || Cfg.Mode["Type"] != "cloud" {
+	CfgLock.RLock()
+	isCloud := Cfg.Mode != nil && Cfg.Mode["Type"] == "cloud"
+	CfgLock.RUnlock()
+	if !isCloud {
 		return true
 	}
 	return IsActingMaster()
@@ -151,6 +171,8 @@ func WebUIEnabled() bool {
 
 // ClusterActive 是否已组建集群(需要参与容灾同步与选举)
 func ClusterActive() bool {
+	CfgLock.RLock()
+	defer CfgLock.RUnlock()
 	if Cfg.Mode == nil {
 		return false
 	}
@@ -191,6 +213,8 @@ func ApplyStandbyMasters(list string) bool {
 //  2. 手动指定的备选主节点 Mode["Standbys"](逗号分隔)
 //  3. 开启 MasterAuto 时, 其余具备探测能力的 mesh 节点按地址排序补入
 func MasterList() []string {
+	CfgLock.RLock()
+	defer CfgLock.RUnlock()
 	out := []string{}
 	seen := map[string]bool{}
 	add := func(ep string) {
@@ -201,13 +225,13 @@ func MasterList() []string {
 		seen[ep] = true
 		out = append(out, ep)
 	}
-	add(MasterEndpoint())
 	if Cfg.Mode != nil {
+		add(Cfg.Mode["Master"])
 		for _, s := range strings.Split(Cfg.Mode["Standbys"], ",") {
 			add(s)
 		}
 	}
-	if MasterAutoEnabled() {
+	if Cfg.Mode != nil && Cfg.Mode["MasterAuto"] == "true" {
 		addrs := []string{}
 		for addr, m := range Cfg.Network {
 			if m.Pingmesh {
@@ -215,8 +239,9 @@ func MasterList() []string {
 			}
 		}
 		sort.Strings(addrs)
+		portStr := strconv.Itoa(Cfg.Port)
 		for _, addr := range addrs {
-			add(addr + ":" + strconv.Itoa(Cfg.Port))
+			add(addr + ":" + portStr)
 		}
 	}
 	return out

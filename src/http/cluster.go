@@ -25,17 +25,87 @@ func configClusterRoutes() {
 			return
 		}
 		v := g.LocalVersion()
+		es := g.GetElectionSnapshot()
+		g.CfgLock.RLock()
+		addr, name, modeType := g.Cfg.Addr, g.Cfg.Name, g.Cfg.Mode["Type"]
+		g.CfgLock.RUnlock()
 		RenderJson(w, map[string]interface{}{
-			"addr":      g.Cfg.Addr,
-			"name":      g.Cfg.Name,
+			"addr":      addr,
+			"name":      name,
 			"epoch":     v.Epoch,
 			"epochtime": v.Time,
 			"epochby":   v.By,
 			"conflicts": len(g.ListConflicts()),
-			"mode":      g.Cfg.Mode["Type"],
+			"mode":      modeType,
 			"acting":    g.IsActingMaster(),
+			"term":      es.Term,
+			"leader":    es.Leader,
 			"userrev":   g.UserRev(),
+			"alertrev":  funcs.AlertStateRev(),
+			"commit":    g.BuildCommit,
 		})
+	})
+
+	// Raft/Quorum 拉票接口(节点间互信 HMAC 验签)
+	http.HandleFunc("/api/cluster/vote.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
+			denyFor(w, r)
+			return
+		}
+		var req g.VoteRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		RenderJson(w, g.HandleVoteRequest(req))
+	})
+
+	// Raft/Quorum 领导者租约心跳接口(节点间互信 HMAC 验签)
+	http.HandleFunc("/api/cluster/heartbeat.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
+			denyFor(w, r)
+			return
+		}
+		var req g.HeartbeatRequest
+		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
+			http.Error(w, "bad request", http.StatusBadRequest)
+			return
+		}
+		RenderJson(w, g.HandleHeartbeat(req))
+	})
+
+	// Push-on-Write 立即同步通知: 收到主节点推送后立即异步执行一次 ClusterSync（内置单飞防抖）
+	http.HandleFunc("/api/cluster/sync-now.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) && !AuthAdmin(r) {
+			denyFor(w, r)
+			return
+		}
+		funcs.TriggerSyncNow()
+		RenderJson(w, map[string]interface{}{"status": "true"})
+	})
+
+	// 告警事件与全局屏蔽同步(节点间): 供备机热备，强制 HMAC 验签 + AES-256-GCM 加密
+	http.HandleFunc("/api/cluster/alertstate.json", func(w http.ResponseWriter, r *http.Request) {
+		r.ParseForm()
+		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
+			denyFor(w, r)
+			return
+		}
+		payload, err := json.Marshal(funcs.ExportAlertState())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		enc, err := g.EncryptPayload(payload, g.GetPassword())
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=UTF-8")
+		fmt.Fprintln(w, enc)
 	})
 
 	// 用户表同步(节点间): 登录账户密码随主节点。含 bcrypt 哈希,
@@ -55,7 +125,7 @@ func configClusterRoutes() {
 			"rev":   g.UserRev(),
 			"users": users,
 		})
-		enc, err := g.EncryptPayload(payload, g.Cfg.Password)
+		enc, err := g.EncryptPayload(payload, g.GetPassword())
 		if err != nil {
 			http.Error(w, err.Error(), http.StatusInternalServerError)
 			return
@@ -83,7 +153,8 @@ func configClusterRoutes() {
 				return
 			}
 			seelog.Info("[func:/api/cluster/conflicts.json] restored overwritten config ", id)
-			RenderJson(w, map[string]string{"status": "true", "info": "已重新发布本节点被覆盖的版本, 将在下一同步周期同步到全网"})
+			go funcs.BroadcastSyncNow()
+			RenderJson(w, map[string]string{"status": "true", "info": "已重新发布本节点被覆盖的版本, 正在实时同步到全网"})
 		case "dismiss":
 			g.DismissConflict(id)
 			RenderJson(w, map[string]string{"status": "true"})
@@ -135,8 +206,9 @@ func configClusterRoutes() {
 		}
 		seelog.Info("[func:/api/cluster/masters.json] master policy updated: master=",
 			g.Cfg.Mode["Master"], " standbys=", g.Cfg.Mode["Standbys"], " auto=", g.Cfg.Mode["MasterAuto"])
+		go funcs.BroadcastSyncNow()
 		preout["status"] = "true"
-		preout["info"] = "主节点策略已更新, 将在下一同步周期生效"
+		preout["info"] = "主节点策略已更新, 正在实时推送至全网节点"
 		RenderJson(w, preout)
 	})
 }

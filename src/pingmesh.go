@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log"
 	"os"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -12,6 +13,7 @@ import (
 	"github.com/zenlenet/pingmesh/src/funcs"
 	"github.com/zenlenet/pingmesh/src/g"
 	"github.com/zenlenet/pingmesh/src/http"
+	"github.com/zenlenet/pingmesh/src/tsdb"
 )
 
 // 版本信息(BuildTime / GitCommit 由 -ldflags 注入, 见 deploy/install.sh 与 Dockerfile)
@@ -43,8 +45,13 @@ func main() {
 	g.FlagPort = *port
 	g.FlagListen = *listen
 	g.FlagWebUI = *webui
+	g.BuildCommit = GitCommit
+	g.BuildTime = BuildTime
 	g.ParseConfig(Version)
 	g.InitTimezone()
+	if _, err := tsdb.InitDefault(filepath.Join(g.Root, "db", "tsdb")); err != nil {
+		log.Println("[warn] init tsdb failed, continuing with sqlite only:", err)
+	}
 	// 首次安装的主节点: 用 -name/-addr 初始化节点身份(仅首次, 不覆盖后续在页面改名)
 	if g.FreshInstall && *join == "" {
 		if *name != "" {
@@ -65,11 +72,12 @@ func main() {
 			log.Fatalln("[Fault]join master fail:", err)
 		}
 	}
-	go funcs.ClearArchive()
+	safeGo("clearArchive", funcs.ClearArchive)
 	funcs.StartDbMaintenance()
 	sched := &scheduler{}
 	sched.start()
 	go sched.watchClock()
+	funcs.StartQuorumElection()
 	http.StartHttp()
 }
 
@@ -80,23 +88,41 @@ type scheduler struct {
 	c  *cron.Cron
 }
 
+// safeGo 在独立协程里执行后台任务并捕获 panic, 避免单次任务 panic 使整个探测/告警进程退出。
+func safeGo(name string, f func()) {
+	go func() {
+		defer func() {
+			if r := recover(); r != nil {
+				log.Printf("[panic] background task %s recovered: %v", name, r)
+			}
+		}()
+		f()
+	}()
+}
+
 func (s *scheduler) start() {
 	c := cron.New()
 	c.AddFunc("*/10 * * * * *", func() {
-		go funcs.Ping()
-		go func() {
+		safeGo("ping", funcs.Ping)
+		safeGo("masterAlertSweep", func() {
 			time.Sleep(3 * time.Second)
 			funcs.MasterAlertSweep()
-		}()
+		})
 	}, "ping")
 	c.AddFunc("*/60 * * * * *", func() {
-		go funcs.Mapping()
-		if g.Cfg.Mode["Type"] == "cloud" || g.ClusterActive() {
-			go funcs.ClusterSync()
+		safeGo("mapping", funcs.Mapping)
+		// ClusterActive() 已含 cloud 判定且在 CfgLock 下读取, 替代原先无锁直接读 Cfg.Mode 的竞争
+		if g.ClusterActive() {
+			safeGo("clusterSync", funcs.ClusterSync)
 		}
 	}, "mapping")
+	c.AddFunc("0 */5 * * * *", func() {
+		if st := tsdb.Default(); st != nil {
+			safeGo("tsdbFlush", func() { _ = st.Flush() })
+		}
+	}, "tsdbFlush")
 	c.AddFunc("0 0 * * * *", func() {
-		go funcs.ClearArchive()
+		safeGo("clearArchive", funcs.ClearArchive)
 	}, "mtc")
 	c.Start()
 	s.mu.Lock()
@@ -121,13 +147,32 @@ func (s *scheduler) watchClock() {
 	defer ticker.Stop()
 	for now := range ticker.C {
 		nowWall := now.Round(0)
-		if clockSteppedBack(prevWall, nowWall, now.Sub(prevMono)) {
-			log.Printf("[clock] wall clock stepped backward by %s, restarting scheduler", prevWall.Sub(nowWall).Round(time.Second))
+		if stepped, delta := clockStepped(prevWall, nowWall, now.Sub(prevMono)); stepped {
+			dir := "backward"
+			abs := -delta
+			if delta > 0 {
+				dir = "forward"
+				abs = delta
+			}
+			log.Printf("[clock] wall clock stepped %s by %s, restarting scheduler", dir, abs.Round(time.Second))
 			s.restart()
 		}
 		prevWall = time.Now().Round(0)
 		prevMono = time.Now()
 	}
+}
+
+// clockStepped 报告墙上时间相对单调时钟是否发生大幅跳变：
+// 回拨超过 2 秒（防止 cron 卡死不触发）或前跳超过 30 秒（防止 VM 校时异常触发数小时积压任务风暴）。
+func clockStepped(prevWall, nowWall time.Time, monoElapsed time.Duration) (bool, time.Duration) {
+	if monoElapsed <= 0 {
+		return false, 0
+	}
+	delta := nowWall.Sub(prevWall) - monoElapsed
+	if delta < -2*time.Second || delta > 30*time.Second {
+		return true, delta
+	}
+	return false, delta
 }
 
 // clockSteppedBack 报告墙上时间相对单调时钟是否往回跳了超过 2 秒。
