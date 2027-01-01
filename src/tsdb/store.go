@@ -134,6 +134,7 @@ func Open(dir string) (*Store, error) {
 		return nil, err
 	}
 	s.walFile = f
+	s.reconcileReplay()
 	return s, nil
 }
 
@@ -293,80 +294,133 @@ func targetFileName(target string) string {
 	return hex.EncodeToString([]byte(target)) + ".tsb"
 }
 
+func sortDedup(list []Sample) []Sample {
+	sort.Slice(list, func(i, j int) bool { return list[i].Ts < list[j].Ts })
+	out := list[:0]
+	for _, pt := range list {
+		if len(out) > 0 && out[len(out)-1].Ts == pt.Ts {
+			continue
+		}
+		out = append(out, pt)
+	}
+	return out
+}
+
+// flushLocked 把 Head 压缩落盘。已写成功的日期立即从 Head 移除, 失败的留待下次重试, 两边不会同时计数。
 func (s *Store) flushLocked() error {
 	var firstErr error
 	for target, list := range s.head {
-		if len(list) == 0 {
-			continue
-		}
-		sort.Slice(list, func(i, j int) bool { return list[i].Ts < list[j].Ts })
-		// 去重 + 按本地日期分组, 确保每个块都严格归属单天目录
-		dedup := list[:0]
-		for _, pt := range list {
-			if len(dedup) > 0 && dedup[len(dedup)-1].Ts == pt.Ts {
-				continue
-			}
-			dedup = append(dedup, pt)
-		}
+		// 按本地日期分组, 确保每个块都严格归属单天目录
 		byDay := map[string][]Sample{}
-		for _, pt := range dedup {
+		for _, pt := range sortDedup(list) {
 			dk := dayKey(pt.Ts)
 			byDay[dk] = append(byDay[dk], pt)
 		}
-		targetOK := true
+		var remain []Sample
 		for dk, pts := range byDay {
-			dayDir := filepath.Join(s.dir, dk)
-			if err := os.MkdirAll(dayDir, 0755); err != nil {
-				targetOK = false
+			if err := s.appendBlock(dk, target, pts); err != nil {
+				remain = append(remain, pts...)
 				if firstErr == nil {
 					firstErr = err
-				}
-				continue
-			}
-			frame, _, err := encodeChunk(pts)
-			if err != nil {
-				targetOK = false
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			fp := filepath.Join(dayDir, targetFileName(target))
-			f, err := os.OpenFile(fp, os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-			if err != nil {
-				targetOK = false
-				if firstErr == nil {
-					firstErr = err
-				}
-				continue
-			}
-			_, werr := f.Write(frame)
-			cerr := f.Close()
-			if werr != nil || cerr != nil {
-				targetOK = false
-				if werr != nil && firstErr == nil {
-					firstErr = werr
-				} else if cerr != nil && firstErr == nil {
-					firstErr = cerr
 				}
 			}
 		}
-		if targetOK {
+		if len(remain) == 0 {
 			delete(s.head, target)
-		}
-	}
-	if firstErr == nil && s.walFile != nil {
-		_ = s.walFile.Close()
-		s.walFile = nil
-		_ = os.Truncate(filepath.Join(s.dir, "wal.log"), 0)
-		f, err := os.OpenFile(filepath.Join(s.dir, "wal.log"), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
-		if err == nil {
-			s.walFile = f
 		} else {
-			firstErr = err
+			s.head[target] = sortDedup(remain)
 		}
 	}
-	return firstErr
+	if firstErr != nil {
+		return firstErr // WAL 保留: 重启回放时会跳过已落盘的样本
+	}
+	if s.walFile != nil {
+		return s.walFile.Truncate(0) // 以 O_APPEND 打开, 截断后从头续写, 无需重新打开
+	}
+	return nil
+}
+
+// appendBlock 追加一个压缩块; 写入失败时把文件截回原长度, 否则半个块会挡住后面所有块的读取
+func (s *Store) appendBlock(day, target string, pts []Sample) error {
+	dir := filepath.Join(s.dir, day)
+	if err := os.MkdirAll(dir, 0755); err != nil {
+		return err
+	}
+	frame, _, err := encodeChunk(pts)
+	if err != nil {
+		return err
+	}
+	f, err := os.OpenFile(filepath.Join(dir, targetFileName(target)), os.O_CREATE|os.O_WRONLY|os.O_APPEND, 0644)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	fi, err := f.Stat()
+	if err != nil {
+		return err
+	}
+	if _, err := f.Write(frame); err != nil {
+		_ = f.Truncate(fi.Size())
+		return err
+	}
+	return nil
+}
+
+// reconcileReplay 启动回放 WAL 后执行: 截掉崩溃留下的半个块, 并去掉已经落盘的样本
+func (s *Store) reconcileReplay() {
+	for target, list := range s.head {
+		onDisk := map[int64]bool{}
+		seenDay := map[string]bool{}
+		for _, pt := range list {
+			dk := dayKey(pt.Ts)
+			if seenDay[dk] {
+				continue
+			}
+			seenDay[dk] = true
+			fp := filepath.Join(s.dir, dk, targetFileName(target))
+			repairTail(fp)
+			pts, err := readBlockFile(fp, math.MinInt64, math.MaxInt64)
+			if err != nil {
+				continue
+			}
+			for _, d := range pts {
+				onDisk[d.Ts] = true
+			}
+		}
+		keep := list[:0]
+		for _, pt := range list {
+			if !onDisk[pt.Ts] {
+				keep = append(keep, pt)
+			}
+		}
+		if len(keep) == 0 {
+			delete(s.head, target)
+		} else {
+			s.head[target] = keep
+		}
+	}
+}
+
+func repairTail(path string) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return
+	}
+	off := 0
+	for off+chunkHeaderSize <= len(data) {
+		hdr, err := decodeChunkHeader(data[off : off+chunkHeaderSize])
+		if err != nil {
+			break
+		}
+		next := off + chunkHeaderSize + int(hdr.PayloadLen)
+		if next > len(data) {
+			break
+		}
+		off = next
+	}
+	if off < len(data) {
+		_ = os.Truncate(path, int64(off))
+	}
 }
 
 // Close 刷盘并关闭文件句柄及异步远程写。
@@ -384,18 +438,25 @@ func (s *Store) Close() error {
 	return err
 }
 
-func dayKeysInRange(startTs, endTs int64) []string {
+// dayKeysInRange 区间内实际存在的日期目录。只列已有目录, 起止时间跨度再大也不会放大开销。
+func (s *Store) dayKeysInRange(startTs, endTs int64) []string {
 	if endTs < startTs {
 		return nil
 	}
-	cur := time.Unix(startTs, 0).In(time.Local)
-	cur = time.Date(cur.Year(), cur.Month(), cur.Day(), 0, 0, 0, 0, time.Local)
-	end := time.Unix(endTs, 0).In(time.Local)
-	endDay := time.Date(end.Year(), end.Month(), end.Day(), 0, 0, 0, 0, time.Local)
+	entries, err := os.ReadDir(s.dir)
+	if err != nil {
+		return nil
+	}
 	var keys []string
-	for !cur.After(endDay) {
-		keys = append(keys, cur.Format("20060102"))
-		cur = cur.AddDate(0, 0, 1)
+	for _, e := range entries {
+		if !e.IsDir() || len(e.Name()) != 8 {
+			continue
+		}
+		day, err := time.ParseInLocation("20060102", e.Name(), time.Local)
+		if err != nil || day.Unix() > endTs || day.AddDate(0, 0, 1).Unix() <= startTs {
+			continue
+		}
+		keys = append(keys, e.Name())
 	}
 	return keys
 }
@@ -407,7 +468,7 @@ func (s *Store) Query(target string, startTs, endTs int64) ([]Sample, error) {
 	s.mu.RLock()
 	var out []Sample
 	fname := targetFileName(target)
-	for _, dk := range dayKeysInRange(startTs, endTs) {
+	for _, dk := range s.dayKeysInRange(startTs, endTs) {
 		fp := filepath.Join(s.dir, dk, fname)
 		pts, err := readBlockFile(fp, startTs, endTs)
 		if err != nil {
@@ -518,7 +579,7 @@ func (s *Store) QueryAgg(target string, startTs, endTs, stepSec int64) ([]AggBuc
 	defer s.mu.RUnlock()
 
 	fname := targetFileName(target)
-	for _, dk := range dayKeysInRange(startTs, endTs) {
+	for _, dk := range s.dayKeysInRange(startTs, endTs) {
 		data, err := os.ReadFile(filepath.Join(s.dir, dk, fname))
 		if err != nil {
 			continue
