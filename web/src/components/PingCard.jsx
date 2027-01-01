@@ -59,7 +59,7 @@ export function usePingSeries(apiurl, range) {
 }
 
 /** 迷你曲线卡片(概览/反向 Ping 共用), 对应旧版 .ping-card */
-export function PingCard({ title, target, apiurl, range, onOpen }) {
+export function PingCard({ title, target, apiurl, range, onOpen, extra = null, place = '', alarm = false }) {
   const { data, failed } = usePingSeries(apiurl, range);
   const [asn, setAsn] = useState(null);
 
@@ -73,9 +73,12 @@ export function PingCard({ title, target, apiurl, range, onOpen }) {
   const m = data ? lastMetric(data.avgdelay, data.losspk) : { delay: '-', loss: '-', lossRaw: null };
 
   return (
-    <Card sx={{ ...cardHover, cursor: 'pointer' }}>
+    <Card sx={{ ...cardHover, cursor: 'pointer', ...(alarm && { borderColor: '#f3c6cc' }) }}>
       <CardActionArea onClick={onOpen} disableRipple sx={{ '& .MuiCardActionArea-focusHighlight': { display: 'none' } }}>
-        <Typography noWrap sx={{ px: 2, pt: 1.75, pb: 0.5, fontSize: 13.5, fontWeight: 600 }}>{title}</Typography>
+        <Stack direction="row" alignItems="baseline" gap={1} sx={{ px: 2, pt: 1.75, pb: 0.5 }}>
+          <Typography noWrap sx={{ flex: 1, minWidth: 0, fontSize: 13.5, fontWeight: 600 }}>{title}</Typography>
+          {place && <Typography component="span" sx={{ flex: 'none', fontSize: 12, color: 'text.disabled' }}>{place}</Typography>}
+        </Stack>
         <Box sx={{ px: 0.5, height: 140, '@media (max-width:900px)': { height: 118 }, '@media (max-width:480px)': { height: 108 } }}>
           {data || failed ? <EChart option={option} height="100%" /> : (
             <Box sx={{ height: '100%', px: 1.5, py: 1.25, display: 'flex', flexDirection: 'column', justifyContent: 'flex-end', gap: 1 }}>
@@ -88,6 +91,7 @@ export function PingCard({ title, target, apiurl, range, onOpen }) {
           <Badge tone="gray" mono>{target}</Badge>
           <Badge tone="indigo">{failed ? '失败' : `${m.delay} ms`}</Badge>
           <Badge tone={lossTone(m.lossRaw)}>丢包率 {m.loss}</Badge>
+          {extra}
           {asn && asn.asn && <Badge tone="gray" title={`AS${asn.asn} ${asn.holder} ${asn.prefix || ''}`}>{asnShort(asn)}</Badge>}
         </Stack>
       </CardActionArea>
