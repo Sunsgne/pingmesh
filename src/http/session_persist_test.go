@@ -36,6 +36,14 @@ func TestSessionPersistsAcrossRestart(t *testing.T) {
 	}
 	tok := cookies[0].Value
 
+	var raw int
+	db.QueryRow(`SELECT count(1) FROM sessions WHERE token = ?`, tok).Scan(&raw)
+	if raw != 0 {
+		t.Fatal("raw session token must not be stored")
+	}
+	// 旧版明文会话升级后仍可用, 并改存为摘要
+	db.Exec(`UPDATE sessions SET token = ?`, tok)
+
 	// 模拟进程重启：清空内存会话，再从 SQLite 恢复
 	sessionsLock.Lock()
 	sessions = map[string]*Session{}
@@ -49,16 +57,21 @@ func TestSessionPersistsAcrossRestart(t *testing.T) {
 		t.Fatalf("session not restored after restart: %+v", s)
 	}
 
+	db.QueryRow(`SELECT count(1) FROM sessions WHERE token = ?`, tok).Scan(&raw)
+	if raw != 0 {
+		t.Fatal("legacy raw token not migrated")
+	}
+
 	// 踢出会话后内存和库里都应清除
 	kickUser("admin", nil)
 	sessionsLock.Lock()
-	_, inMem := sessions[tok]
+	_, inMem := sessions[sessionKey(tok)]
 	sessionsLock.Unlock()
 	if inMem {
 		t.Fatal("kicked session still in memory")
 	}
 	var cnt int
-	db.QueryRow(`SELECT count(1) FROM sessions WHERE token = ?`, tok).Scan(&cnt)
+	db.QueryRow(`SELECT count(1) FROM sessions WHERE token IN (?, ?)`, tok, sessionKey(tok)).Scan(&cnt)
 	if cnt != 0 {
 		t.Fatalf("kicked session still in sqlite, cnt=%d", cnt)
 	}

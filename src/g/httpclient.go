@@ -21,6 +21,13 @@ var SharedTransport = &http.Transport{
 	ExpectContinueTimeout: 1 * time.Second,
 }
 
+// NewPeerClient 节点间请求专用: 不跟随跳转, 否则成员节点可以把请求引向本机或云元数据地址。
+func NewPeerClient(timeout time.Duration) *http.Client {
+	c := NewHTTPClient(timeout)
+	c.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return c
+}
+
 // NewHTTPClient 返回复用共享连接池的 HTTP 客户端。
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	return &http.Client{

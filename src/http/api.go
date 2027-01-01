@@ -1,6 +1,7 @@
 package http
 
 import (
+	"context"
 	"crypto/sha256"
 	"database/sql"
 	"encoding/hex"
@@ -353,7 +354,6 @@ func configApiRoutes() {
 			rangeStart, rangeEnd = r.Form["start"][0], r.Form["end"][0]
 		}
 		listpreout := []string{}
-		datapreout := []g.AlertLog{}
 		// 仅在需要日期目录时查最近 90 天，避免全表 GROUP BY 拖慢报警页加载
 		if r.FormValue("dates") == "1" {
 			querySql := "select distinct substr(logtime,1,10) as ldate from alertlog order by ldate desc limit 90"
@@ -377,82 +377,7 @@ func configApiRoutes() {
 			}
 			limit = lv
 		}
-		querySql := "select rowid,logtime,targetname,targetip,tracert,ifnull(ack,0),ifnull(ackby,''),ifnull(ackreason,''),ifnull(acktime,''),ifnull(alerttype,''),ifnull(reason,''),ifnull(tag,''),ifnull(avgdelay,0),ifnull(loss,0),ifnull(jitter,0) from alertlog where logtime between ? and ? order by logtime desc limit ?"
-		rows, err := g.Db.Query(querySql, rangeStart, rangeEnd, limit)
-		seelog.Debug("[func:/api/alert.json] Query ", querySql)
-		if err != nil {
-			seelog.Error("[func:/api/alert.json] Query ", err)
-		} else {
-			g.CfgLock.RLock()
-			selfName, selfAddr := g.Cfg.Name, g.Cfg.Addr
-			g.CfgLock.RUnlock()
-			netMap := g.SnapshotNetwork()
-			selfCfg := g.SnapshotSelfCfg()
-			tagSet := map[string]bool{}
-			for rows.Next() {
-				l := new(g.AlertLog)
-				err := rows.Scan(&l.Id, &l.Logtime, &l.Targetname, &l.Targetip, &l.Tracert, &l.Ack, &l.Ackby, &l.Ackreason, &l.Acktime,
-					&l.AlertType, &l.Reason, &l.Tag, &l.AvgDelay, &l.Loss, &l.Jitter)
-				if err != nil {
-					seelog.Error("[/api/alert.json] Rows", err)
-					continue
-				}
-				l.Fromname = selfName
-				l.Fromip = selfAddr
-				// 名称按当前配置解析: 节点改名后历史告警同步显示新名
-				if n, ok := netMap[l.Targetip]; ok && n.Name != "" {
-					l.Targetname = n.Name
-				}
-				// 老数据无类型时补全展示(不写回库)
-				if l.AlertType == "" || l.Tag == "" {
-					rule := map[string]string{}
-					for _, t := range selfCfg.Topology {
-						if t["Addr"] == l.Targetip {
-							rule = t
-							break
-						}
-					}
-					if l.AvgDelay == 0 && l.Loss == 0 && l.Jitter == 0 {
-						l.AlertType = "quality"
-						l.Reason = "历史告警(升级前未记录类型)"
-						l.Tag = "QUALITY:" + l.Fromip + "→" + l.Targetip
-					} else if len(rule) > 0 {
-						l.AlertType, l.Reason, l.Tag = funcs.ClassifyAlert(l.Fromip, l.Targetip, rule, l.AvgDelay, l.Loss, l.Jitter)
-					}
-				}
-				if l.Tag != "" {
-					tagSet[l.Tag] = true
-				}
-				datapreout = append(datapreout, *l)
-			}
-			rows.Close()
-			// 只按本次命中的 tag 查询复发次数(精准走 idx_alertlog_tag 索引，不再全表扫描)
-			if len(tagSet) > 0 {
-				placeholders := make([]string, 0, len(tagSet))
-				tagArgs := make([]interface{}, 0, len(tagSet))
-				for tg := range tagSet {
-					placeholders = append(placeholders, "?")
-					tagArgs = append(tagArgs, tg)
-				}
-				tagTotal := map[string]int{}
-				trows, terr := g.Db.Query("select tag, count(1) from alertlog where tag in ("+strings.Join(placeholders, ",")+") group by tag", tagArgs...)
-				if terr == nil {
-					for trows.Next() {
-						var tag string
-						var cnt int
-						if trows.Scan(&tag, &cnt) == nil {
-							tagTotal[tag] = cnt
-						}
-					}
-					trows.Close()
-				}
-				for i := range datapreout {
-					if datapreout[i].Tag != "" {
-						datapreout[i].Occur = tagTotal[datapreout[i].Tag]
-					}
-				}
-			}
-		}
+		datapreout := localAlertRows(r.Context(), rangeStart, rangeEnd, limit)
 		lout, _ := json.Marshal(listpreout)
 		dout, _ := json.Marshal(datapreout)
 		fmt.Fprintln(w, "["+string(lout)+","+string(dout)+"]")
@@ -1016,4 +941,89 @@ func configApiRoutes() {
 		w.Write(body)
 	})
 
+}
+
+// localAlertRows 本节点的链路级报警明细(/api/alert.json 与主节点聚合接口共用)
+func localAlertRows(ctx context.Context, rangeStart, rangeEnd string, limit int) []g.AlertLog {
+	datapreout := []g.AlertLog{}
+	if g.Db == nil {
+		return datapreout
+	}
+	querySql := "select rowid,logtime,targetname,targetip,tracert,ifnull(ack,0),ifnull(ackby,''),ifnull(ackreason,''),ifnull(acktime,''),ifnull(alerttype,''),ifnull(reason,''),ifnull(tag,''),ifnull(avgdelay,0),ifnull(loss,0),ifnull(jitter,0) from alertlog where logtime between ? and ? order by logtime desc limit ?"
+	rows, err := g.Db.QueryContext(ctx, querySql, rangeStart, rangeEnd, limit)
+	seelog.Debug("[func:/api/alert.json] Query ", querySql)
+	if err != nil {
+		seelog.Error("[func:/api/alert.json] Query ", err)
+	} else {
+		g.CfgLock.RLock()
+		selfName, selfAddr := g.Cfg.Name, g.Cfg.Addr
+		g.CfgLock.RUnlock()
+		netMap := g.SnapshotNetwork()
+		selfCfg := g.SnapshotSelfCfg()
+		tagSet := map[string]bool{}
+		for rows.Next() {
+			l := new(g.AlertLog)
+			err := rows.Scan(&l.Id, &l.Logtime, &l.Targetname, &l.Targetip, &l.Tracert, &l.Ack, &l.Ackby, &l.Ackreason, &l.Acktime,
+				&l.AlertType, &l.Reason, &l.Tag, &l.AvgDelay, &l.Loss, &l.Jitter)
+			if err != nil {
+				seelog.Error("[/api/alert.json] Rows", err)
+				continue
+			}
+			l.Fromname = selfName
+			l.Fromip = selfAddr
+			// 名称按当前配置解析: 节点改名后历史告警同步显示新名
+			if n, ok := netMap[l.Targetip]; ok && n.Name != "" {
+				l.Targetname = n.Name
+			}
+			// 老数据无类型时补全展示(不写回库)
+			if l.AlertType == "" || l.Tag == "" {
+				rule := map[string]string{}
+				for _, t := range selfCfg.Topology {
+					if t["Addr"] == l.Targetip {
+						rule = t
+						break
+					}
+				}
+				if l.AvgDelay == 0 && l.Loss == 0 && l.Jitter == 0 {
+					l.AlertType = "quality"
+					l.Reason = "历史告警(升级前未记录类型)"
+					l.Tag = "QUALITY:" + l.Fromip + "→" + l.Targetip
+				} else if len(rule) > 0 {
+					l.AlertType, l.Reason, l.Tag = funcs.ClassifyAlert(l.Fromip, l.Targetip, rule, l.AvgDelay, l.Loss, l.Jitter)
+				}
+			}
+			if l.Tag != "" {
+				tagSet[l.Tag] = true
+			}
+			datapreout = append(datapreout, *l)
+		}
+		rows.Close()
+		// 只按本次命中的 tag 查询复发次数(精准走 idx_alertlog_tag 索引，不再全表扫描)
+		if len(tagSet) > 0 {
+			placeholders := make([]string, 0, len(tagSet))
+			tagArgs := make([]interface{}, 0, len(tagSet))
+			for tg := range tagSet {
+				placeholders = append(placeholders, "?")
+				tagArgs = append(tagArgs, tg)
+			}
+			tagTotal := map[string]int{}
+			trows, terr := g.Db.QueryContext(ctx, "select tag, count(1) from alertlog where tag in ("+strings.Join(placeholders, ",")+") group by tag", tagArgs...)
+			if terr == nil {
+				for trows.Next() {
+					var tag string
+					var cnt int
+					if trows.Scan(&tag, &cnt) == nil {
+						tagTotal[tag] = cnt
+					}
+				}
+				trows.Close()
+			}
+			for i := range datapreout {
+				if datapreout[i].Tag != "" {
+					datapreout[i].Occur = tagTotal[datapreout[i].Tag]
+				}
+			}
+		}
+	}
+	return datapreout
 }

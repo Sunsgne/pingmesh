@@ -96,6 +96,10 @@ func securityHeaders(next http.Handler) http.Handler {
 // configHealthRoutes 注册无需鉴权的健康检查端点, 便于负载均衡/容器探活。
 func configHealthRoutes() {
 	http.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
+		if !opsVisible(r) {
+			RenderJson(w, map[string]string{"status": "ok"})
+			return
+		}
 		acting := "false"
 		if g.IsActingMaster() {
 			acting = "true"

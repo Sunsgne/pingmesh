@@ -1,6 +1,7 @@
 package funcs
 
 import (
+	"net/url"
 	"database/sql"
 	"errors"
 	"net/http"
@@ -125,7 +126,7 @@ func TestProbeDownClockSkewReason(t *testing.T) {
 		},
 	}
 	reason := probeHTTPErrorReason(resp, nil)
-	if !strings.Contains(reason, "时钟偏差") || !strings.Contains(reason, "-32207") {
+	if !strings.Contains(reason, "时钟偏差") || !strings.Contains(reason, "比主节点快 32207 秒") {
 		t.Fatalf("expected clock skew diagnosis, got %q", reason)
 	}
 	if r := probeHTTPErrorReason(nil, errors.New("dial tcp 10.100.1.15:8899: connect: connection refused")); !strings.Contains(r, "拒绝连接") {
@@ -146,7 +147,7 @@ func TestProbeDownClockSkewReason(t *testing.T) {
 	for _, f := range (*sent)[0].Fields {
 		joined += f[0] + ":" + f[1] + "\n"
 	}
-	if !strings.Contains(joined, "时钟偏差") || !strings.Contains(joined, "-32207") {
+	if !strings.Contains(joined, "时钟偏差") || !strings.Contains(joined, "32207") {
 		t.Fatalf("expected clock skew detail in alert fields, got:\n%s", joined)
 	}
 }
@@ -247,5 +248,13 @@ func TestMailHeaderSanitizeAndHtmlEscape(t *testing.T) {
 	}
 	if !strings.Contains(htmlOut, "line1<br/>&lt;b&gt;x&lt;/b&gt;") {
 		t.Fatalf("expected escaped multiline field in htmlMail: %s", htmlOut)
+	}
+}
+
+func TestProbeErrorReasonHidesSignedURL(t *testing.T) {
+	err := &url.Error{Op: "Get", URL: g.SignURL("http://10.0.0.9:8899/api/alerthealth.json", "tok"), Err: errors.New("no route to host")}
+	reason := probeHTTPErrorReason(nil, err)
+	if strings.Contains(reason, "sign=") || strings.Contains(reason, "nonce=") || !strings.Contains(reason, "no route to host") {
+		t.Fatalf("signed URL leaked or cause lost: %q", reason)
 	}
 }

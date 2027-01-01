@@ -121,7 +121,8 @@ export default function Topology({ config: cfg }) {
         if (!alive || (e && e.name === 'AbortError' && ctrl.signal.aborted)) return;
       }
 
-      // 降级路径（兼容旧版本后端）
+      // 降级路径（兼容旧版本后端）: 逐节点接口不含延迟, 清掉上一次的数值以免与新状态对不上
+      setLinkMetrics(null);
       runPool(sources, 6, async (addr) => {
         const url = addr === cfg.Addr ? '/api/topology.json' + rangeQueryString(range) : proxyTopologyUrl(addr, cfg.Port, range);
         try {
@@ -134,7 +135,7 @@ export default function Topology({ config: cfg }) {
       }, { signal: ctrl.signal });
     })();
     return () => { alive = false; ctrl.abort(); };
-  }, [tw.range, tw.custom]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [tw.range, tw.custom, sources]); // eslint-disable-line react-hooks/exhaustive-deps
 
   // 自动刷新链路状态(只重新拉数据, 不整页重载, 诊断弹窗和筛选保持不变)
   useEffect(() => {
@@ -149,8 +150,12 @@ export default function Topology({ config: cfg }) {
 
   useEffect(() => {
     if (empty) return;
+    const list = Object.values(status);
+    const settled = list.length > 0 && list.every((x) => x.st !== 'pending');
+    if (!st.hasAlert && settled) stopAlarm();
     if (st.hasAlert && soundRef.current && !window.__alertAudio) startAlarm(topoCfg.Tsound || '/alert-soft.wav');
-  }, [st.hasAlert]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [st.hasAlert, status]); // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => stopAlarm, []);
 
   const onSound = (e) => {
     setSound(e.target.checked);

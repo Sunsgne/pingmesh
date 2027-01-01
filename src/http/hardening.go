@@ -21,6 +21,7 @@ var postOnlyPaths = map[string]bool{
 	"/api/sendmailtest.json":    true,
 	"/api/cluster/masters.json": true,
 	"/api/mode.json":            true,
+	"/api/alertevent/ack.json":  true,
 }
 
 // 以 GET 参数执行写操作、又需兼容节点间转发的接口: 只拦截浏览器发起的跨站请求
@@ -30,6 +31,15 @@ var crossSiteWritePaths = map[string]bool{
 	"/api/logout.json":   true,
 }
 
+// globalMuteWrite 全局屏蔽的增删(list 为只读)。同时看查询串和表单, 防止把 action 放在另一处绕过检查。
+func globalMuteWrite(r *http.Request) bool {
+	if r.URL.Path != "/api/globalmute.json" {
+		return false
+	}
+	a := r.FormValue("action")
+	return a == "add" || a == "del"
+}
+
 func isWriteRequest(r *http.Request) bool {
 	if postOnlyPaths[r.URL.Path] {
 		return true
@@ -37,6 +47,9 @@ func isWriteRequest(r *http.Request) bool {
 	if r.URL.Path == "/api/mute.json" {
 		a := r.URL.Query().Get("action")
 		return a == "add" || a == "del"
+	}
+	if globalMuteWrite(r) {
+		return true
 	}
 	if r.URL.Path == "/api/alert/switch.json" {
 		return r.Method == http.MethodPost
@@ -63,7 +76,7 @@ func sameOrigin(r *http.Request) bool {
 // csrfGuard 拦截跨站伪造的状态变更请求
 func csrfGuard(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if postOnlyPaths[r.URL.Path] && r.Method != http.MethodPost {
+		if (postOnlyPaths[r.URL.Path] || globalMuteWrite(r)) && r.Method != http.MethodPost {
 			http.Error(w, "Method Not Allowed", http.StatusMethodNotAllowed)
 			return
 		}
@@ -97,6 +110,14 @@ func ipTrustable(r *http.Request) bool {
 		return false
 	}
 	return r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("X-Real-IP") == ""
+}
+
+// opsVisible 运维指标是否可见: 直连节点端口(防火墙仅放行内网)或已登录; 经反向代理来的匿名公网请求不可见
+func opsVisible(r *http.Request) bool {
+	if r.Header.Get("X-Forwarded-For") == "" && r.Header.Get("X-Real-IP") == "" {
+		return true
+	}
+	return GetSession(r) != nil
 }
 
 // clientIP 客户端真实 IP: 仅当请求来自本机反向代理时才采信 X-Real-IP

@@ -339,6 +339,12 @@ func PingStorageBatch(batch []targetResult, start time.Time) {
 	if len(batch) == 0 {
 		return
 	}
+	if storeProbeSQL(batch, start) {
+		storeProbeTSDB(batch, start)
+	}
+}
+
+func storeProbeSQL(batch []targetResult, start time.Time) bool {
 	logtime := g.ProbeLogTime(start)
 	bucket := g.RollupBucket(start)
 	g.DLock.Lock()
@@ -346,21 +352,21 @@ func PingStorageBatch(batch []targetResult, start time.Time) {
 	tx, err := g.Db.Begin()
 	if err != nil {
 		seelog.Error("[func:PingStorageBatch] Begin ", err)
-		return
+		return false
 	}
 	// OR IGNORE: 聚簇表以 (target, logtime) 为主键, 同一时刻重复写入时只保留一条, 汇总也只累加一次
 	stmt, err := tx.Prepare("INSERT OR IGNORE INTO pinglog (logtime, target, maxdelay, mindelay, avgdelay, sendpk, revcpk, losspk, jitter) values(?,?,?,?,?,?,?,?,?)")
 	if err != nil {
 		seelog.Error("[func:PingStorageBatch] Prepare ", err)
 		tx.Rollback()
-		return
+		return false
 	}
 	roll, err := tx.Prepare(g.RollupRowSQL)
 	if err != nil {
 		seelog.Error("[func:PingStorageBatch] Prepare rollup ", err)
 		stmt.Close()
 		tx.Rollback()
-		return
+		return false
 	}
 	for _, r := range batch {
 		res, err := stmt.Exec(logtime, r.Addr, r.Stat.MaxDelay, r.Stat.MinDelay, r.Stat.AvgDelay, r.Stat.SendPk, r.Stat.RevcPk, r.Stat.LossPk, r.Stat.Jitter)
@@ -385,11 +391,15 @@ func PingStorageBatch(batch []targetResult, start time.Time) {
 	stmt.Close()
 	if err := tx.Commit(); err != nil {
 		seelog.Error("[func:PingStorageBatch] Commit ", err)
-		return
+		return false
 	}
 	seelog.Debug("[func:PingStorageBatch] (", logtime, ") stored ", len(batch), " targets in one tx")
 
-	// 双写嵌入式时序库(不持 SQLite 锁, 失败不影响主链路与告警)
+	return true
+}
+
+// storeProbeTSDB 双写嵌入式时序库: 不持 SQLite 锁(刷盘压缩较慢), 失败不影响主链路与告警
+func storeProbeTSDB(batch []targetResult, start time.Time) {
 	if st := tsdb.Default(); st != nil {
 		alignedTs := g.AlignUnixProbe(start.Unix())
 		pts := make([]tsdb.Point, 0, len(batch))

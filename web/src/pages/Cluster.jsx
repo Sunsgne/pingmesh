@@ -20,7 +20,7 @@ const muted = { color: palette.text3 };
 const dash = <Box component="span" sx={muted}>—</Box>;
 
 function apiErrMsg(prefix, e, ver) {
-  if (e && e.name === 'AbortError') return prefix + '：请求超时，集群节点较多时请稍后重试';
+  if (e && (e.name === 'AbortError' || e.name === 'TimeoutError')) return prefix + '：请求超时，集群节点较多时请稍后重试';
   const status = e && e.status ? e.status : (e instanceof SyntaxError ? 200 : 0);
   if (status === 404) {
     return prefix + '：端口上实际运行的后端是 v' + (ver || '?') + '（需 v2.0.0+ 才有集群接口）。' +

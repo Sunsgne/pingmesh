@@ -354,7 +354,7 @@ export default function NodeModal({ req, onClose, cfg, onChanged, toast, onGotoI
           </Table>
         </Box>
         <Box sx={plainSx}>
-          在这里直接选择由哪些探测节点来监测本目标（新勾选的使用默认阈值 200ms/30%），不必再逐个编辑探测节点。
+          在这里直接选择由哪些探测节点来监测本目标（新勾选的使用默认阈值：延迟 200ms、较基线 +80%、丢包 30%），不必再逐个编辑探测节点。
           需要一次添加多个目标？<Link component="button" type="button" underline="none" onClick={onGotoImport} sx={{ fontSize: 12, verticalAlign: 'baseline' }}>批量导入 CSV / JSON →</Link>
         </Box>
       </Box>

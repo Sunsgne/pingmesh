@@ -10,7 +10,8 @@ export class HttpError extends Error {
 
 async function request(url, init = {}, timeout = 0, externalSignal = null) {
   const ctrl = new AbortController();
-  const timer = timeout > 0 ? setTimeout(() => ctrl.abort(), timeout) : null;
+  let timedOut = false;
+  const timer = timeout > 0 ? setTimeout(() => { timedOut = true; ctrl.abort(); }, timeout) : null;
   const onExtAbort = () => ctrl.abort();
   if (externalSignal) {
     if (externalSignal.aborted) ctrl.abort();
@@ -21,6 +22,10 @@ async function request(url, init = {}, timeout = 0, externalSignal = null) {
     const text = await r.text();
     if (!r.ok) throw new HttpError(r.status, text);
     return text;
+  } catch (e) {
+    // 超时和主动取消都是 AbortError; 区分开, 否则页面会把超时当成取消而不提示失败
+    if (timedOut && e && e.name === 'AbortError') throw Object.assign(new Error('请求超时'), { name: 'TimeoutError' });
+    throw e;
   } finally {
     if (timer) clearTimeout(timer);
     if (externalSignal) externalSignal.removeEventListener('abort', onExtAbort);
@@ -118,7 +123,7 @@ export async function postForm(url, data = {}, { timeout = 0, signal = null } = 
 
 export function errorText(e, fallback = '请求失败') {
   if (!e) return fallback;
-  if (e.name === 'AbortError') return '请求超时';
+  if (e.name === 'AbortError' || e.name === 'TimeoutError') return '请求超时';
   if (e.body) return String(e.body).trim().substring(0, 200) || fallback;
   return e.message || fallback;
 }

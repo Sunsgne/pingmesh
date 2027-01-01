@@ -144,9 +144,9 @@ func setSessionCookie(w http.ResponseWriter, r *http.Request, username, role str
 	token := newToken()
 	s := &Session{Username: username, Role: role, Expire: time.Now().Add(sessionTTL)}
 	sessionsLock.Lock()
-	sessions[token] = s
+	sessions[sessionKey(token)] = s
 	sessionsLock.Unlock()
-	persistSession(token, s)
+	persistSession(sessionKey(token), s)
 	secure := requestScheme(r) == "https"
 	http.SetCookie(w, &http.Cookie{
 		Name:     sessionCookie,

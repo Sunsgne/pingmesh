@@ -15,15 +15,20 @@ import (
 var processStart = time.Now()
 
 // configMetricsRoutes 注册 Prometheus 文本格式的 /metrics 自观测端点。
-// 与 /healthz 一致: 仅暴露运维指标(无配置/密钥), 端口已由节点防火墙限内网,
-// 便于 Prometheus/Grafana 直接抓取而无需会话。
+// 内网 Prometheus 直连节点端口抓取, 无需会话; 经 nginx 来的公网请求需登录(内容含节点名和内网 IP)。
 func configMetricsRoutes() {
-	http.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) {
-		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
-		var b strings.Builder
-		writeMetrics(&b)
-		_, _ = w.Write([]byte(b.String()))
-	})
+	http.HandleFunc("/metrics", metricsHandler)
+}
+
+func metricsHandler(w http.ResponseWriter, r *http.Request) {
+	if !opsVisible(r) {
+		http.NotFound(w, r)
+		return
+	}
+	w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+	var b strings.Builder
+	writeMetrics(&b)
+	_, _ = w.Write([]byte(b.String()))
 }
 
 func lbl(v string) string {
@@ -99,12 +104,10 @@ func writeMetrics(b *strings.Builder) {
 	mGauge(b, "pingmesh_probe_targets", float64(snap.Targets))
 	mHelp(b, "pingmesh_probe_cycle_seconds", "最近一轮探测耗时(秒)", "gauge")
 	mGauge(b, "pingmesh_probe_cycle_seconds", snap.CycleSeconds)
-	mHelp(b, "pingmesh_probe_snapshot_age_seconds", "最近一轮探测距今(秒)", "gauge")
-	age := 0.0
+	mHelp(b, "pingmesh_probe_snapshot_age_seconds", "最近一轮探测距今(秒); 尚未完成过探测时不输出样本", "gauge")
 	if !snap.At.IsZero() {
-		age = time.Since(snap.At).Seconds()
+		mGauge(b, "pingmesh_probe_snapshot_age_seconds", time.Since(snap.At).Seconds())
 	}
-	mGauge(b, "pingmesh_probe_snapshot_age_seconds", age)
 
 	// 每目标指标: 严格按 Prometheus 文本规范将同一指标族的 HELP/TYPE 与样本连续输出(避免交错导致严格抓取器拒收)
 	names := map[string]string{}
@@ -114,6 +117,15 @@ func writeMetrics(b *strings.Builder) {
 	targetTags := make([]string, len(snap.Results))
 	for i, res := range snap.Results {
 		targetTags[i] = `{target="` + lbl(res.Target) + `",name="` + lbl(names[res.Target]) + `"}`
+	}
+	// 全丢时没有时延可言: 不输出样本, 否则 0 会被当成极低时延
+	emitDelay := func(name, help string, get func(g.ProbeResult) float64) {
+		mHelp(b, name, help, "gauge")
+		for i, res := range snap.Results {
+			if res.St.RevcPk > 0 {
+				b.WriteString(name + targetTags[i] + " " + strconv.FormatFloat(get(res), 'f', -1, 64) + "\n")
+			}
+		}
 	}
 	emitTargetFloat := func(name, help string, get func(g.ProbeResult) float64) {
 		mHelp(b, name, help, "gauge")
@@ -127,15 +139,15 @@ func writeMetrics(b *strings.Builder) {
 			b.WriteString(name + targetTags[i] + " " + strconv.Itoa(get(res)) + "\n")
 		}
 	}
-	emitTargetFloat("pingmesh_probe_delay_ms", "每目标平均时延(ms)", func(r g.ProbeResult) float64 { return r.St.AvgDelay })
-	emitTargetFloat("pingmesh_probe_min_delay_ms", "每目标最小时延(ms)", func(r g.ProbeResult) float64 {
+	emitDelay("pingmesh_probe_delay_ms", "每目标平均时延(ms)", func(r g.ProbeResult) float64 { return r.St.AvgDelay })
+	emitDelay("pingmesh_probe_min_delay_ms", "每目标最小时延(ms)", func(r g.ProbeResult) float64 {
 		if r.St.MinDelay < 0 {
 			return 0
 		}
 		return r.St.MinDelay
 	})
-	emitTargetFloat("pingmesh_probe_max_delay_ms", "每目标最大时延(ms)", func(r g.ProbeResult) float64 { return r.St.MaxDelay })
-	emitTargetFloat("pingmesh_probe_jitter_ms", "每目标抖动(ms)", func(r g.ProbeResult) float64 { return r.St.Jitter })
+	emitDelay("pingmesh_probe_max_delay_ms", "每目标最大时延(ms)", func(r g.ProbeResult) float64 { return r.St.MaxDelay })
+	emitDelay("pingmesh_probe_jitter_ms", "每目标抖动(ms)", func(r g.ProbeResult) float64 { return r.St.Jitter })
 	emitTargetFloat("pingmesh_probe_loss_ratio", "每目标丢包率(0..1)", func(r g.ProbeResult) float64 { return r.St.LossPk / 100.0 })
 	emitTargetInt("pingmesh_probe_sent_packets", "每目标本轮发包数", func(r g.ProbeResult) int { return r.St.SendPk })
 	emitTargetInt("pingmesh_probe_recv_packets", "每目标本轮收包数", func(r g.ProbeResult) int { return r.St.RevcPk })

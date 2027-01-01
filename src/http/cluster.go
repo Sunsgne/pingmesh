@@ -3,8 +3,10 @@ package http
 import (
 	"encoding/json"
 	"fmt"
+	"io"
 	"net/http"
 	"strings"
+	"sync/atomic"
 
 	"github.com/cihub/seelog"
 	"github.com/zenlenet/pingmesh/src/funcs"
@@ -15,6 +17,48 @@ import (
 //   /api/clusterinfo.json   节点间互探的轻量信息(纪元/模式/是否代理主)
 //   /api/cluster/status.json 聚合全集群容灾态势(界面用)
 //   /api/cluster/masters.json 配置主节点/备选/自动容灾(管理员)
+
+// electionBodySigned 收到过带报文签名的主节点心跳后置位, 之后不带签名的选主请求一律拒绝。
+// 置位前放行, 是为了滚动升级: 先升级 Agent, 再升级备节点, 最后升级主节点。
+var electionBodySigned atomic.Bool
+
+// readElectionRPC 校验选主请求并解出报文; ok=false 时已写好错误响应
+func readElectionRPC(w http.ResponseWriter, r *http.Request, dst interface{}) (signed, ok bool) {
+	r.ParseForm()
+	nonce := r.FormValue("nonce")
+	if !g.VerifySign(r.URL.Path, r.FormValue("ts"), nonce, r.FormValue("sign")) {
+		denyFor(w, r)
+		return false, false
+	}
+	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 1<<16))
+	if err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false, false
+	}
+	bsign := r.FormValue(g.BodySignParam)
+	signed = bsign != ""
+	if (signed && !g.VerifyRequestBody(r.URL.Path, nonce, bsign, body)) || (!signed && electionBodySigned.Load()) {
+		seelog.Warnf("[quorum] rejected %s from %s: body signature missing or invalid", r.URL.Path, r.RemoteAddr)
+		deny(w)
+		return false, false
+	}
+	if err := json.Unmarshal(body, dst); err != nil {
+		http.Error(w, "bad request", http.StatusBadRequest)
+		return false, false
+	}
+	return signed, true
+}
+
+func renderElectionRPC(w http.ResponseWriter, r *http.Request, v interface{}) {
+	bs, err := json.Marshal(v)
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusInternalServerError)
+		return
+	}
+	w.Header().Set("Content-Type", "application/json; charset=UTF-8")
+	w.Header().Set(g.BodySignHeader, g.SignResponseBody(r.URL.Path, r.FormValue("nonce"), bs))
+	w.Write(bs)
+}
 
 func configClusterRoutes() {
 
@@ -46,34 +90,26 @@ func configClusterRoutes() {
 		})
 	})
 
-	// Raft/Quorum 拉票接口(节点间互信 HMAC 验签)
+	// Raft/Quorum 拉票接口(节点间互信 HMAC 验签 + 报文签名)
 	http.HandleFunc("/api/cluster/vote.json", func(w http.ResponseWriter, r *http.Request) {
-		r.ParseForm()
-		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
-			denyFor(w, r)
-			return
-		}
 		var req g.VoteRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
-			return
+		if _, ok := readElectionRPC(w, r, &req); ok {
+			renderElectionRPC(w, r, g.HandleVoteRequest(req))
 		}
-		RenderJson(w, g.HandleVoteRequest(req))
 	})
 
-	// Raft/Quorum 领导者租约心跳接口(节点间互信 HMAC 验签)
+	// Raft/Quorum 领导者租约心跳接口(节点间互信 HMAC 验签 + 报文签名)
 	http.HandleFunc("/api/cluster/heartbeat.json", func(w http.ResponseWriter, r *http.Request) {
-		r.ParseForm()
-		if !g.VerifySign(r.URL.Path, r.FormValue("ts"), r.FormValue("nonce"), r.FormValue("sign")) {
-			denyFor(w, r)
-			return
-		}
 		var req g.HeartbeatRequest
-		if err := json.NewDecoder(http.MaxBytesReader(w, r.Body, 1<<16)).Decode(&req); err != nil {
-			http.Error(w, "bad request", http.StatusBadRequest)
+		signed, ok := readElectionRPC(w, r, &req)
+		if !ok {
 			return
 		}
-		RenderJson(w, g.HandleHeartbeat(req))
+		resp := g.HandleHeartbeat(req)
+		if signed && resp.OK {
+			electionBodySigned.Store(true)
+		}
+		renderElectionRPC(w, r, resp)
 	})
 
 	// Push-on-Write 立即同步通知: 收到主节点推送后立即异步执行一次 ClusterSync（内置单飞防抖）
